@@ -2,22 +2,35 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-v1.1.0-orange)
+![Version](https://img.shields.io/badge/version-v1.1.9-orange)
 
 > 用 **真实浏览器**（Playwright 驱动本机 Edge）完成 U校园（Unipus）课程的
 > **学习时长、视频/音频、单元测试、口语录音**，带 **AI 版两遍满分答题**
 > （交卷后解密判题接口拿标准答案）、**多策略选择器回退**、
 > **环境自检 / DOM 探针 / 密钥图形设置 / 断点续跑**等工程配套。
-> 2026-11-23 安全审计修复：提交成功必须有请求或页面变化证据，未答/未提交不再记 `done`；
-> 修复选择题填充与无 `name` 分组；API 强制 TLS 校验，账号密码改为 DPAPI 加密存储。
+> PC 端做不了的 `ai-spoken`（Talk with AI）走 `mobile/` **真机自动化**（ADB 驱动）；
+> 双击桌面入口打开**本地控制面板**，不用记命令行。
+> 提交成功必须有请求或页面变化证据，未答/未提交不记 `done`；API 强制 TLS 校验，
+> 账号密码用 DPAPI 加密存本机。
 
-当前版本 **v1.1.0**｜平台 Windows 10/11｜许可 MIT
+当前版本 **v1.1.9**（2026-11-29）｜平台 Windows 10/11｜许可 MIT
 GitHub 仓库：https://github.com/YZH0831/unipus-auto-study
 
 > **EN** · Automate Unipus (U校园) courses with a real browser (Playwright + Edge):
 > study time, video/audio, unit quizzes and speaking recordings, with AI answering,
-> resume-from-checkpoint and a local control panel. Hardened submit-state checks,
-> TLS verification and DPAPI-backed credentials. Windows, MIT.
+> resume-from-checkpoint, a local control panel and ADB-based mobile automation for
+> PC-unsupported speaking tasks. Hardened submit-state checks, TLS verification and
+> DPAPI-backed credentials. Windows, MIT.
+
+## 更新说明
+
+当前 **v1.1.9**（2026-11-29）已在 [Releases](https://github.com/YZH0831/unipus-auto-study/releases) 发布，下载 `unipus-auto-study-v1.1.9.zip` 解压覆盖即可升级（`config.yaml` 等本地配置不会被覆盖）。
+
+- **v1.1.9**：PC 端不支持的 `ai-spoken` 标记为已看，不再反复重试；按页面校验 `courseId` 避免串题；新增运行状态记录防重复回放。
+- **v1.1.8**：新增 `mobile/` 真机自动化，专治 PC 端做不了的 Talk with AI 1~4（电脑发声、手机麦克风收音）。
+- **v1.1.7**：修复主观题上传卡住、下拉切换与角色选择误判。
+
+完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
