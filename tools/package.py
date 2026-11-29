@@ -26,6 +26,9 @@ INCLUDE = [
     "SetDeepSeekKey.bat",
     "_gen_bat.py",
     "upc/*.py",
+    "mobile/*.py",
+    "mobile/README.md",
+    "ui/index.html",
     "tools/*.py",
     "tests/*.py",
     "docs/*.md",
@@ -79,6 +82,17 @@ def main():
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         for p, rel in sorted(files, key=lambda x: x[1]):
             zf.write(p, f"unipus-auto-study/{rel}")
+
+    # 自检：关键文件缺一即失败（曾因白名单漏掉 mobile/ 导致分发包缺手机端功能）
+    with zipfile.ZipFile(out) as zf:
+        names = set(zf.namelist())
+    required = ["unipus-auto-study/main.py", "unipus-auto-study/requirements.txt",
+                "unipus-auto-study/upc/__init__.py", "unipus-auto-study/mobile/auto_twai.py"]
+    missing = [n for n in required if n not in names]
+    if missing:
+        print(f"[ FAIL ] 分发包缺关键文件：{missing}")
+        out.unlink(missing_ok=True)
+        return 2
 
     size = out.stat().st_size / 1024
     print(f"[ OK ] 打包完成：{out}")

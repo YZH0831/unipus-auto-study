@@ -1,5 +1,17 @@
 # 更新日志
 
+## v1.1.9 — 2026-11-29（WorkBuddy）
+
+修复 `ai-spoken`（Talk with AI）任务的收尾判定与页面校验。
+
+### 修复
+
+- PC 端明确不支持的 `ai-spoken` 任务现在标记为已处理（seen），不再反复重试。
+- 按页面校验 `courseId`，避免跨课程串题/误判。
+- 新增 `upc/runstate.py` 的运行状态记录，配合标记逻辑避免重复回放。
+
+涉及 `tools/study_ai.py`、`upc/mark_seen.py`、`upc/runstate.py`。
+
 ## v1.1.8 — 2026-11-26（WorkBuddy）
 
 新增 `mobile/`：**真机自动化**，专治 PC 端做不了的 `ai-spoken`（Talk with AI 1~4）。
