@@ -42,6 +42,12 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 
+if not exist "tools\ui_server.py" (
+  echo [错误] 缺少 tools\ui_server.py，项目文件不完整。
+  pause
+  exit /b 1
+)
+
 rem 双击 / ui = 打开控制面板
 if "%~1"=="" goto ui
 if /i "%~1"=="ui" goto ui
@@ -63,7 +69,8 @@ rem 用 pythonw 起窗口：双击后直接出现面板窗口，不留黑框。
 rem 面板窗口关掉时，后台服务会自己退出，不留野进程。
 if exist ".venv\Scripts\pythonw.exe" (
   start "" ".venv\Scripts\pythonw.exe" tools\ui_server.py
-  exit /b 0
+  set "RC=0"
+  goto finish
 )
 echo [!] 缺 pythonw.exe，退回控制台模式（关掉这个黑框即停止面板）
 ".venv\Scripts\python.exe" -u tools\ui_server.py

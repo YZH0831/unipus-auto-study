@@ -516,7 +516,8 @@ rem 用 pythonw 起窗口：双击后直接出现面板窗口，不留黑框。
 rem 面板窗口关掉时，后台服务会自己退出，不留野进程。
 if exist ".venv\Scripts\pythonw.exe" (
   start "" ".venv\Scripts\pythonw.exe" tools\ui_server.py
-  exit /b 0
+  set "RC=0"
+  goto finish
 )
 echo [!] 缺 pythonw.exe，退回控制台模式（关掉这个黑框即停止面板）
 ".venv\Scripts\python.exe" -u tools\ui_server.py
