@@ -51,22 +51,32 @@ class Report:
     # ------------------------------------------------------------------
     def save(self):
         out_dir = Path(self.cfg.output_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.log.warning(f"报告目录不可用 ({type(exc).__name__})")
+            return None
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         data = self.to_dict()
 
         json_path = out_dir / f"report_{stamp}.json"
         md_path = out_dir / f"report_{stamp}.md"
+        saved = []
         try:
             json_path.write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+            saved.append(json_path)
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"写 JSON 报告失败: {str(exc)[:80]}")
         try:
             md_path.write_text(self.to_markdown(data), encoding="utf-8")
+            saved.append(md_path)
         except Exception as exc:  # noqa: BLE001
             self.log.warning(f"写 Markdown 报告失败: {str(exc)[:80]}")
+        if len(saved) != 2:
+            self.log.warning(f"报告保存不完整，已写入 {len(saved)}/2 份")
+            return md_path if md_path in saved else None
         self.log.info(f"报告已生成: {md_path}")
         self.log.info(f"             {json_path}")
         return md_path

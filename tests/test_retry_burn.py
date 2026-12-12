@@ -41,10 +41,10 @@ def check(name, fn):
 
 
 def _tmp_state():
-    p = Path(tempfile.gettempdir()) / "_rs_burn_test.json"
-    if p.exists():
-        p.unlink()
-    return p
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as fp:
+        path = Path(fp.name)
+    path.unlink()
+    return path
 
 
 def t_syntax():
@@ -84,7 +84,33 @@ def t_ttl_disabled():
         p.unlink(missing_ok=True)
 
 
-def t_gate_order():
+def t_gate_order(flow, monkeypatch):
+    from unittest.mock import Mock
+    from upc import progress
+    from tools import study_ai
+
+    # The last page type is checked before consulting the retry cache.
+    flow.leaves[0]["tab_type"] = "check"
+    flow.leaves[1]["tab_type"] = "discussion"
+    RunState(flow.progress).burn_retry("m2")
+    seen = []
+    original = RunState.retry_burned
+
+    def lookup(state, key):
+        seen.append(key)
+        return original(state, key)
+
+    monkeypatch.setattr(RunState, "retry_burned", lookup)
+    monkeypatch.setattr(progress, "micro_done", Mock(return_value=False))
+    monkeypatch.setattr(progress, "count_done", Mock(return_value=0))
+    monkeypatch.setattr(progress, "verify", Mock(return_value=(0, 0)))
+    assert flow.run("--verify") == 0
+    assert seen == ["m2"]
+    assert study_ai._play_media.call_count == 3
+    assert RunState(flow.progress).burned_count == 1
+
+
+def _standalone_gate_order():
     """闸门顺序：先判节末类型，再判本地记账，最后才是真播重做。"""
     seg = SRC[SRC.find("_mkey = lf.get("):]
     seg = seg[:seg.find("done += 1")]
@@ -111,7 +137,7 @@ def main():
     check("study_ai.py 语法", t_syntax)
     check("RunState 记账 / 落盘 / 复位", t_burn_roundtrip)
     check("enabled=False 时不记账", t_ttl_disabled)
-    check("闸门顺序：节末类型 → 本地记账 → 真播重做", t_gate_order)
+    check("闸门顺序：节末类型 → 本地记账 → 真播重做", _standalone_gate_order)
     check("收尾提示指明需手动发表", t_mark_text)
     print("=" * 56)
     print(f"结果：{PASS}/{PASS + FAIL} 通过" + ("，全绿 ✓" if not FAIL else "，有失败 ✗"))

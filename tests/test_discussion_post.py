@@ -1,15 +1,7 @@
 # -*- coding: utf-8 -*-
 """回归测试：讨论区「真发帖」（离线，不碰浏览器）。
 
-实测结论（2026-11-25，重要）：
-    U校园 **PC 端** Discussion 页的「发表」按钮是死的——JS dispatchEvent、
-    Playwright 真实点击、先点「发表回复」再点「发表」三种方式全是
-    0 个网络请求；内容确实进了编辑器（.dis-content，101 字符，键盘逐字打也试过），
-    但点完不消失、不提示、不发请求。同页每次打开都弹「请检查网络」。
-    → 只标记已看时叶子 pass=1，但节圈永远不蓝；这不是程序能力问题。
-
-本测试只验证「发帖这套判定逻辑本身是对的」，保证平台修好后加
-`--quiz-discussion` 就能直接用：
+使用假页面记录当前分支。输入框清空不证明平台已接受内容。
 
   1. 输入框没内容 → 不发，(False, 'no-text')
   2. 找不到「发表」按钮 → (False, 'no-btn')
@@ -21,35 +13,16 @@
 用法：python tests/test_discussion_post.py
 """
 import ast
-import json
-import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import importlib.util  # noqa: E402
+from tools.study_ai import _post_discussion  # noqa: E402
 
 SRC = (ROOT / "tools" / "study_ai.py").read_text(encoding="utf-8")
 PASS, FAIL = 0, 0
-
-# 直接 import study_ai 会连带跑 main 的依赖，这里用 ast 截出需要的函数
-# 和 JS_* 常量单独 exec（不触发模块级副作用）。
-_ns = {"os": os, "json": json}
-_keep = []
-for node in ast.parse(SRC).body:
-    if isinstance(node, ast.FunctionDef) and node.name in (
-            "_post_discussion", "_page_alive"):
-        _keep.append(node)
-    elif isinstance(node, ast.Assign):
-        for _t in node.targets:
-            if isinstance(_t, ast.Name) and _t.id.startswith("JS_"):
-                _keep.append(node)
-                break
-exec(compile(ast.Module(body=_keep, type_ignores=[]),
-             "<study_ai>", "exec"), _ns)
-_post_discussion = _ns["_post_discussion"]
 
 
 def check(name, fn):

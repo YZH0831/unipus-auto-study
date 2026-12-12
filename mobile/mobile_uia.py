@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import subprocess
+from subprocess import SubprocessError
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -32,6 +33,8 @@ SHOTS.mkdir(parents=True, exist_ok=True)
 
 def sh(args: list[str], timeout: int = 40) -> str:
     p = subprocess.run([ADB] + args, capture_output=True, timeout=timeout)
+    if p.returncode:
+        raise OSError(f"ADB 失败 ({p.returncode})")
     return (p.stdout or b"").decode("utf-8", "replace")
 
 
@@ -74,8 +77,7 @@ def nodes(root: ET.Element):
 def cmd_texts() -> None:
     root = dump_xml()
     if root is None:
-        print("拿不到界面")
-        return
+        raise OSError("拿不到界面")
     seen = set()
     for lbl, desc, rid, b, c, n in nodes(root):
         t = lbl or desc
@@ -89,8 +91,7 @@ def cmd_texts() -> None:
 def cmd_dump() -> None:
     root = dump_xml()
     if root is None:
-        print("拿不到界面")
-        return
+        raise OSError("拿不到界面")
     for lbl, desc, rid, b, c, n in nodes(root):
         if n.get("clickable") != "true":
             continue
@@ -111,23 +112,32 @@ def find_nodes(root: ET.Element, key: str):
 def cmd_tap(key: str, idx: int = 0) -> None:
     root = dump_xml()
     if root is None:
-        print("拿不到界面")
-        return
+        raise OSError("拿不到界面")
     hits = find_nodes(root, key)
     if not hits:
         print(f"[tap] 找不到「{key}」")
-        cmd_texts()
-        return
+        raise OSError("找不到目标")
     if idx >= len(hits):
         idx = 0
     label, b, c, n = hits[idx]
     print(f"[tap] 命中 {len(hits)} 个，用第 {idx} 个「{label[:40]}」 {b}")
-    if c:
-        sh(["shell", "input", "tap", str(c[0]), str(c[1])])
-        time.sleep(1.2)
+    if not c:
+        raise OSError("目标位置未知")
+    sh(["shell", "input", "tap", str(c[0]), str(c[1])])
+    time.sleep(1.2)
 
 
 def main() -> int:
+    try:
+        return _run()
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, SubprocessError, ValueError, IndexError) as exc:
+        print(f"设备任务失败 ({type(exc).__name__})")
+        return 1
+
+
+def _run() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 1
@@ -149,7 +159,9 @@ def main() -> int:
         name = a[1] if len(a) > 1 else "shot"
         p = SHOTS / f"{name}.png"
         data = subprocess.run([ADB, "exec-out", "screencap", "-p"],
-                              capture_output=True, timeout=40).stdout
+                              capture_output=True, timeout=40, check=True).stdout
+        if not data:
+            return 1
         p.write_bytes(data)
         print(f"[shot] {p} {len(data)} bytes")
     elif a[0] == "back":
@@ -178,6 +190,7 @@ def main() -> int:
         print(sh(["shell", "wm", "size"]), sh(["shell", "wm", "density"]))
     else:
         print(__doc__)
+        return 1
     return 0
 
 

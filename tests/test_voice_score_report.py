@@ -11,6 +11,7 @@
 """
 import ast
 import sys
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,15 +94,29 @@ def t_behavior_log_format():
     assert fmt(False, 0.5) == "判分：scorePct=0.5"
 
 
-print("[口语题评分可见性 · 回归测试]")
-check("源码语法正确", t_syntax)
-check("口语分数专用日志文案", t_voice_score_log_branch)
-check("客观题判分格式保留", t_objective_still_old_format)
-check("报告写入 voice_scores 字段", t_voice_score_report_field)
-check("行为：仅提取口语题且换算百分制", t_behavior_extracts_only_voice)
-check("行为：口语/客观日志格式分流", t_behavior_log_format)
+def main():
+    global PASS, FAIL
+    PASS, FAIL = 0, 0
+    print("[口语题评分可见性 · 回归测试]")
+    check("源码语法正确", t_syntax)
+    check("口语分数专用日志文案", t_voice_score_log_branch)
+    check("客观题判分格式保留", t_objective_still_old_format)
+    check("报告写入 voice_scores 字段", t_voice_score_report_field)
+    check("行为：仅提取口语题且换算百分制", t_behavior_extracts_only_voice)
+    check("行为：口语/客观日志格式分流", t_behavior_log_format)
 
-print("\n" + "=" * 60)
-print(f"结果：{PASS}/{PASS + FAIL} 通过" + (f"，{FAIL} 失败" if FAIL else "，全绿 ✓"))
-print("=" * 60)
-raise SystemExit(1 if FAIL else 0)
+    print("\n" + "=" * 60)
+    print(f"结果：{PASS}/{PASS + FAIL} 通过" + (f"，{FAIL} 失败" if FAIL else "，全绿 ✓"))
+    print("=" * 60)
+    return 1 if FAIL else 0
+
+
+class VoiceScoreRegression(unittest.TestCase):
+    __test__ = False  # pytest collects the individual t_* functions
+
+    def test_all_checks_passed(self):
+        self.assertEqual(main(), 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

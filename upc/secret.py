@@ -16,6 +16,8 @@ import ctypes
 from ctypes import wintypes
 from pathlib import Path
 
+from .atomic import replace_bytes
+
 ROOT = Path(__file__).resolve().parent.parent
 _SECRET_DIR = ROOT / "state"
 
@@ -75,7 +77,7 @@ def save_secret(name: str, value: str) -> bool:
     try:
         _SECRET_DIR.mkdir(parents=True, exist_ok=True)
         enc = _protect(value.encode("utf-8"))
-        _path(name).write_bytes(base64.b64encode(enc))
+        replace_bytes(_path(name), base64.b64encode(enc))
         return True
     except Exception:  # noqa: BLE001
         return False

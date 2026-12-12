@@ -236,7 +236,7 @@ def _resolve_relative(cfg, base):
             cfg["browser"]["fake_audio_wav"] = str((base / wp).resolve())
 
 
-def load_config(path, strict=True):
+def load_config(path, strict=True, *, session_only=False):
     """读取配置。strict=False 时允许缺失文件（用全默认值，供 doctor/probe 使用）。"""
     cfg_path = Path(path)
     if not cfg_path.exists():
@@ -244,8 +244,24 @@ def load_config(path, strict=True):
             sys.exit(f"[配置错误] 配置文件不存在: {cfg_path.resolve()}")
         return Config(_deep_merge(DEFAULTS, {}))
 
-    user_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    try:
+        user_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if user_cfg is None:
+            user_cfg = {}
+        if not isinstance(user_cfg, dict):
+            raise ValueError("root")
+        for key, default in DEFAULTS.items():
+            if isinstance(default, dict) and not isinstance(user_cfg.get(key, {}), dict):
+                raise ValueError(key)
+    except (yaml.YAMLError, OSError, ValueError) as exc:
+        # YAML 异常可能包含配置原文，诊断输出只保留类型。
+        message = f"[配置错误] 文件读取或配置结构无效 ({type(exc).__name__})"
+        if strict:
+            raise SystemExit(message) from None
+        raise ValueError(message) from None
     cfg = Config(_deep_merge(DEFAULTS, user_cfg))
+    # 来源只保存在实例上，不混入序列化的配置键。
+    object.__setattr__(cfg, "_source_path", cfg_path.resolve())
     _resolve_relative(cfg, cfg_path.resolve().parent)
 
     if not strict:
@@ -255,7 +271,7 @@ def load_config(path, strict=True):
     method = cfg.account.login_method
     if method not in ("manual", "password"):
         sys.exit(f"[配置错误] 不支持的 login_method: {method}（可选 manual / password）")
-    if method == "password" and not cfg.account.username:
+    if not session_only and method == "password" and not cfg.account.username:
         sys.exit("[配置错误] login_method=password 时必须填写 account.username 和 account.password")
     auto = bool(cfg.course.get("auto_enter", True))
     if not cfg.course.url and not cfg.course.name_contains and not auto:

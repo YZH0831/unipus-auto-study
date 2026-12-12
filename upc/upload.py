@@ -101,6 +101,9 @@ def fill_work_upload(page, log, lf, stem: str = "", cli=None,
     st = detect(page)
     if not st.get("has"):
         return None
+    if st.get("bad") or st.get("uploading"):
+        log.warning("    上传失败或仍在进行，未确认就绪")
+        return False
     if st.get("items"):
         log.info("    上传区已有作品，跳过生成")
         return True
@@ -132,7 +135,7 @@ def fill_work_upload(page, log, lf, stem: str = "", cli=None,
         if cur.get("bad"):
             log.warning(f"    上传被拒: {cur.get('text', '')[:80]}")
             return False
-        if cur.get("items"):
+        if cur.get("items") and not cur.get("uploading"):
             log.info(f"    上传成功（{waited}s，列表项 {cur.get('items')} 个）")
             return True
         last = cur

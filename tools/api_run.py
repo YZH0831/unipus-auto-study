@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from upc.atomic import replace_bytes
 from upc.api_client import UnipusAPI          # noqa: E402
 from upc.config import load_config            # noqa: E402
 from upc.logutil import setup_logging         # noqa: E402
@@ -138,7 +139,7 @@ def _blank_config_account(root):
             lines[i] = '  password: ""'
             changed = True
     if changed:
-        cfg_path.write_text("\n".join(lines), encoding="utf-8")
+        replace_bytes(cfg_path, "\n".join(lines).encode("utf-8"))
     return changed
 
 
@@ -153,10 +154,22 @@ def save_credentials(root, username, password):
     return True
 
 
+def _default_profile(cfg):
+    default = (ROOT / "config.yaml").resolve()
+    return vars(cfg).get("_source_path", default) == default
+
+
 def load_account(cfg):
     """从加密存储读取账号密码；顺手把 config.yaml 里的明文迁移并清空。"""
     cfg_user = str(cfg.account.get("username") or "")
     cfg_pass = str(cfg.account.get("password") or "")
+    # DPAPI 账号槽位由默认配置独占，其他配置仅读取所选文件。
+    if not _default_profile(cfg):
+        import hashlib
+        profile = str(vars(cfg)["_source_path"])
+        suffix = hashlib.sha256(profile.encode("utf-8")).hexdigest()[:16]
+        object.__setattr__(cfg, "_session_name", f"api_session-{suffix}.json")
+        return cfg_user, cfg_pass
     user = cfg_user or load_secret("account_username") or ""
     password = cfg_pass or load_secret("account_password") or ""
     if cfg_user or cfg_pass:
@@ -186,7 +199,13 @@ def main():
     load_account(cfg)
 
     api = UnipusAPI(cfg, log)
+    try:
+        return _run_api(api, cfg, log, args)
+    finally:
+        api.session.close()
 
+
+def _run_api(api, cfg, log, args):
     # ---------- 0. 先试缓存会话（省去反复登录）----------
     reused = False
     if not args.no_cache:
@@ -214,7 +233,9 @@ def main():
             cfg.account["username"] = u
             cfg.account["password"] = p
             log.info(f"已收到账号：{u[:3]}****{u[-2:] if len(u) > 5 else ''}")
-            if save_credentials(ROOT, u, p):
+            if not _default_profile(cfg):
+                log.info("自定义配置仅本次使用输入的账号，不覆盖默认凭据")
+            elif save_credentials(ROOT, u, p):
                 log.info("账号密码已加密保存到本机（DPAPI），下次不再询问")
             else:
                 log.warning("账号密码加密保存失败，本轮仍可继续；请检查本机凭据存储权限")
@@ -230,16 +251,19 @@ def main():
         api.bind_ticket()
         # 绑完立刻再存一次：这一步才会拿到 ucamUserToken / user_map 等关键 cookie，
         # 少存了后面接口全会 403
-        api.save_session()
+        saved = api.save_session()
 
         api.fetch_user_info()
         if api.school_id:
             api.bind_ticket(api.school_id)
-            api.save_session()
+            saved = api.save_session()
 
         # 只刷新会话的场景：老版 u.unipus.cn 的 getToken 对本账号不可用，
         # 但 AI 版课件只需要会话 cookie，所以这里就可以收工了。
         if args.session_only:
+            if not saved:
+                log.error("本次会话未能保存")
+                return 1
             log.info("会话已刷新并保存（跳过取 token）")
             log.info("接下来可运行：python tools/study_ai.py --list")
             return 0

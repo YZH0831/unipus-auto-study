@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import subprocess
+from subprocess import SubprocessError
 import sys
 import time
 from pathlib import Path
@@ -30,7 +31,9 @@ BTN_RETRY_EVAL = (885, 2386)  # 「查看评价」/「再试一次」那排的�
 
 
 def tap(pt, w=1.0):
-    subprocess.run([ADB, "shell", "input", "tap", str(pt[0]), str(pt[1])], timeout=30)
+    result = subprocess.run([ADB, "shell", "input", "tap", str(pt[0]), str(pt[1])], timeout=30)
+    if result.returncode:
+        raise OSError(f"ADB 失败 ({result.returncode})")
     time.sleep(w)
 
 
@@ -54,6 +57,16 @@ def state() -> str:
 
 
 def main() -> int:
+    try:
+        return _run()
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, SubprocessError, ValueError, IndexError) as exc:
+        print(f"设备任务失败 ({type(exc).__name__})")
+        return 1
+
+
+def _run() -> int:
     a = sys.argv[1:]
     content = ""
     role = "A"
@@ -94,9 +107,12 @@ def main() -> int:
     for i, wav in enumerate(wavs, 1):
         if talk.send_seg(wav, i, len(wavs)):
             ok += 1
+        else:
+            print(f"    本段未确认，停止后续操作。已返回待录音状态 {ok}/{len(wavs)} 段")
+            return 1
         if i < len(wavs):
             time.sleep(wait)
-    print(f"[5] 成功发送 {ok}/{len(wavs)} 段")
+    print(f"[5] 已返回待录音状态 {ok}/{len(wavs)} 段")
 
     print("[6] 结束对话")
     tap(BTN_END, 2.5)
@@ -114,17 +130,22 @@ def main() -> int:
         t = talk.dump_texts()
         done = "已作答 (1/1)" in t
         print(f"    已作答 1/1 = {done}")
+        if not done:
+            return 1
         # 返回目录
         for key in ("返回目录", "继续学习"):
             r = subprocess.run([PY, "-X", "utf8", str(BASE / "mobile_uia.py"), "tap", key],
                                capture_output=True, timeout=60)
-            if "命中" in (r.stdout or b"").decode("utf-8", "replace"):
+            if not r.returncode and "命中" in (r.stdout or b"").decode("utf-8", "replace"):
                 time.sleep(5)
                 break
     else:
         print("    [!] 未进入评价页，需人工检查")
-        subprocess.run([ADB, "exec-out", "screencap", "-p"],
-                       stdout=open(BASE / "shots" / "twai_fail.png", "wb"), timeout=40)
+        shots = BASE / "shots"
+        shots.mkdir(exist_ok=True)
+        with (shots / "twai_fail.png").open("wb") as stream:
+            subprocess.run([ADB, "exec-out", "screencap", "-p"], stdout=stream, timeout=40)
+        return 1
     return 0
 
 

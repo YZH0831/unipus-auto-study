@@ -5,22 +5,27 @@
 覆盖：配置合并与校验、时长预算、目录筛选、答案嗅探解析、题目答案对齐、日志脱敏。
 """
 import sys
+from copy import deepcopy
+from unittest import SkipTest
 import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-PASS, FAIL = 0, 0
+PASS, FAIL, SKIP = 0, 0, 0
 FAILURES = []
 
 
 def check(name, fn):
-    global PASS, FAIL
+    global PASS, FAIL, SKIP
     try:
         fn()
         PASS += 1
         print(f"  ✓ {name}")
+    except SkipTest as exc:
+        SKIP += 1
+        print(f"  - {name} 跳过，{exc}")
     except AssertionError as exc:
         FAIL += 1
         FAILURES.append((name, str(exc)))
@@ -43,7 +48,7 @@ def t_config_defaults():
 
 def t_config_attr_error():
     from upc.config import DEFAULTS, Config
-    cfg = Config(DEFAULTS)
+    cfg = Config(deepcopy(DEFAULTS))
     try:
         cfg.not_exist_key
         raise AssertionError("不存在的键应该抛 AttributeError")
@@ -81,7 +86,7 @@ def t_budget_total():
         warning = info
         debug = info
 
-    cfg = Config(DEFAULTS)
+    cfg = Config(deepcopy(DEFAULTS))
     cfg.duration.mode = "total"
     cfg.duration.total_minutes = 10          # 600 秒
     cfg.duration.min_per_item_s = 1
@@ -103,7 +108,7 @@ def t_budget_min_clamp():
         warning = info
         debug = info
 
-    cfg = Config(DEFAULTS)
+    cfg = Config(deepcopy(DEFAULTS))
     cfg.duration.mode = "total"
     cfg.duration.total_minutes = 1
     cfg.duration.min_per_item_s = 10
@@ -125,7 +130,7 @@ def t_budget_jitter():
         warning = info
         debug = info
 
-    cfg = Config(DEFAULTS)
+    cfg = Config(deepcopy(DEFAULTS))
     cfg.duration.mode = "per_item"
     cfg.duration.per_item_seconds = 100
     b = TimeBudget(cfg, L())
@@ -151,7 +156,7 @@ def t_filter_units():
     for u in ("Unit 1", "Unit 2", "Unit 3", "Unit 4"):
         for i in range(2):
             leaves.append(Leaf(f"upc-{len(leaves)}", f"Task {i}", 2, u, "S"))
-    cfg = Config(DEFAULTS)
+    cfg = Config(deepcopy(DEFAULTS))
     got = filter_leaves(leaves, "2-3", L())
     assert len(got) == 4, f"Unit2-3 应有 4 项，实际 {len(got)}"
     assert all(lf.unit in ("Unit 2", "Unit 3") for lf in got)
@@ -249,7 +254,7 @@ def t_quiz_fallback():
         warning = info
         debug = info
 
-    cfg = Config(DEFAULTS)
+    cfg = Config(deepcopy(DEFAULTS))
     solver = QuizSolver.__new__(QuizSolver)     # 绕过 __init__（不碰浏览器）
     solver.cfg = cfg
     solver.log = L()
@@ -273,8 +278,9 @@ def t_mask():
     from upc.logutil import mask
     assert "sk-abc" in mask("key=sk-abcdefghijklmnop"), mask("sk-abcdefghijklmnop")
     assert "abcdefghijklmnop" not in mask("sk-abcdefghijklmnop")
-    out = mask("phone=13812345678")
-    assert "13812345678" not in out, out
+    sample = "138" + "12345678"
+    out = mask("phone=" + sample)
+    assert sample not in out, out
     assert "138****5678" in out, out
 
 
@@ -282,7 +288,7 @@ def t_llm_parse():
     from upc.llm import LLMClient
     assert LLMClient._parse("ANSWER: B") == "B"
     assert LLMClient._parse("ANSWER：A，C") == "A,C"
-    assert LLMClient._parse("答案就是 A") == "答案就是A".replace("就是", "") or True
+    assert LLMClient._parse("答案就是 A") == "A"
     assert LLMClient._parse("") is None
     # 回归：模型照抄格式模板时不能把 "ANSWER" 当答案交给上层
     assert LLMClient._parse("ANSWER") is None
@@ -306,17 +312,23 @@ def t_llm_free_text():
     # 老路径确实会误伤（记录这个坑，确保 free_text 是必要的）
     assert L.LLMClient._parse(raw) == "A"
 
-    # free_text 清理逻辑：剥掉 ANSWER 标签、保留完整稿子
-    cleaned = __import__("re").sub(r"^\s*ANSWER\s*[:：]\s*", "", raw,
-                                    flags=__import__("re").IGNORECASE).strip()
-    assert cleaned == raw
-    assert len(cleaned) > 100, "口语稿被截短了"
+    from unittest.mock import MagicMock, patch
+    from upc.config import Config, DEFAULTS
+    import json
 
-    # 带 ANSWER: 前缀时也能正确剥离
-    cleaned2 = __import__("re").sub(r"^\s*ANSWER\s*[:：]\s*", "",
-                                     "ANSWER: " + raw,
-                                     flags=__import__("re").IGNORECASE).strip()
-    assert cleaned2 == raw
+    cfg = Config(deepcopy(DEFAULTS))
+    cfg.quiz.llm.update(enabled=True, api_key="offline", base_url="https://test.invalid",
+                        max_calls=2)
+    client = L.LLMClient(cfg, MagicMock())
+    with patch("urllib.request.urlopen") as request:
+        for content in (raw, "ANSWER: " + raw):
+            payload = {"choices": [{"message": {"content": content}}]}
+            request.return_value.__enter__.return_value.read.return_value = json.dumps(
+                payload).encode()
+            result = client.ask("fixture", free_text=True)
+            assert result["answer"] == raw
+            assert len(result["answer"]) > 100
+        assert request.call_count == 2
 
 
 def t_voice_recording_length():
@@ -516,9 +528,9 @@ def t_scoop_parse_real_page():
     """真实现场 HTML：6 个 do/make 下拉空必须全部识别。"""
     import json
     from upc import scoop
-    p = ROOT / "output" / "unknown_6654be8010310bf.json"
+    p = ROOT / "tests" / "fixtures" / "scoop_sanitized.json"
     if not p.exists():
-        return  # 现场文件可能不在分发包里，跳过
+        raise SkipTest("缺少脱敏的历史样本，不读取用户 output")
     html = json.loads(p.read_text(encoding="utf-8")).get("html", "")
     scoops = scoop.parse_scoops_from_html(html)
     assert len(scoops) == 6, f"应识别 6 个下拉空，实际 {len(scoops)}"
@@ -587,8 +599,8 @@ def main():
     check("下拉答案只取候选词", t_scoop_llm_only_from_options)
 
     print("\n" + "=" * 60)
-    total = PASS + FAIL
-    print(f"结果：{PASS}/{total} 通过" + (f"，{FAIL} 失败" if FAIL else "，全绿 ✓"))
+    total = PASS + FAIL + SKIP
+    print(f"检查 {total} 项，通过 {PASS} 项，失败 {FAIL} 项，跳过 {SKIP} 项")
     if FAILURES:
         print("\n失败详情：")
         for name, detail in FAILURES:

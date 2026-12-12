@@ -27,11 +27,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "tools"))
 
 from upc import scoop  # noqa: E402
 from upc.runstate import RunState  # noqa: E402
-import study_ai  # noqa: E402
+from tools import study_ai  # noqa: E402
 
 PASS, FAIL = 0, 0
 SRC = (ROOT / "tools" / "study_ai.py").read_text(encoding="utf-8")
@@ -191,14 +190,45 @@ def t_subjective_accepted_source():
         "状态落盘要记 submitted_subjective"
 
 
-def t_quiz_failed_initialized():
+def t_quiz_failed_initialized(flow):
+    # The next item must not inherit the failed status of the first.
+    import json
+    flow.quiz.side_effect = [{"incomplete": True}, {"unsupported_pc": True},
+                             {"needs_upload": True}]
+    assert flow.run() == 0
+    tasks = json.loads(flow.report.read_text(encoding="utf8"))["tasks"]
+    assert [row["status"] for row in tasks] == [
+        "incomplete", "unsupported_pc", "needs_upload"]
+    state = RunState(flow.progress)
+    assert state.data["leaves"]["0"]["fails"] == 1
+    assert all("fails" not in state.data["leaves"][key] for key in ("1", "2"))
+
+
+def _standalone_quiz_failed_initialized():
     i = SRC.find("quiz_failed = False")
     j = SRC.find("if not pc_skip and not up_skip:")
     assert 0 < i < j, \
         "每个叶子都要先初始化 quiz_failed，否则 PC/上传跳过时会用到上一个叶子的值"
 
 
-def t_subjective_skip_and_report():
+def t_subjective_skip_and_report(flow):
+    import json
+    flow.quiz.side_effect = [{"incomplete": True}, {"unsupported_pc": True},
+                             {"subjective_accepted": True, "score": 0}]
+    assert flow.run() == 0
+    state = RunState(flow.progress)
+    assert state.cached_status("2") == "submitted_subjective"
+    flow.quiz.reset_mock(side_effect=True)
+    flow.quiz.return_value = {"submitted": "ok"}
+    assert flow.run() == 0
+    flow.quiz.assert_called_once()
+    assert flow.quiz.call_args.args[6]["id"] == "0"
+    report = json.loads(flow.report.read_text(encoding="utf8"))
+    assert report["submitted_subjective_skips"] == report["cached_skips"] == 1
+    assert report["tasks"][2]["status"] == "skipped_submitted_subjective"
+
+
+def _standalone_subjective_skip_and_report():
     assert '跳过已交卷待评的主观题' in SRC
     assert '"skipped_submitted_subjective"' in SRC
     assert '已交卷（等老师评分）' in SRC
@@ -307,8 +337,8 @@ def main():
     print("=" * 56)
     check("RunState 记住已交卷状态", t_runstate_status)
     check("作品题交卷判定（源码守卫）", t_subjective_accepted_source)
-    check("quiz_failed 每叶初始化", t_quiz_failed_initialized)
-    check("交卷项的跳过与报告", t_subjective_skip_and_report)
+    check("quiz_failed 每叶初始化", _standalone_quiz_failed_initialized)
+    check("交卷项的跳过与报告", _standalone_subjective_skip_and_report)
     check("下拉：菜单没开才点触发器", t_scoop_pick_closed)
     check("下拉：菜单已开不重复点", t_scoop_skip_trigger_when_open)
     check("下拉：没选上自动重开重试", t_scoop_retry_after_miss)

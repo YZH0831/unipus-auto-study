@@ -542,7 +542,8 @@ td{color:var(--txt)} td.mono{font-family:var(--mono);color:var(--muted);font-siz
         r = await api("/api/stop", {});
       }else{
         const o = collectForm();
-        await api("/api/prefs", o);
+        const saved = await api("/api/prefs", o);
+        if (!saved.ok) { toast(saved.msg, false); return; }
         r = await api("/api/start", o);
       }
       toast(r.msg, r.ok);
@@ -564,8 +565,9 @@ td{color:var(--txt)} td.mono{font-family:var(--mono);color:var(--muted);font-siz
     try{
       const a = await api("/api/rules", body);
       const b = await api("/api/prefs", {auto_start: $("#uAuto").checked});
-      toast(a.ok && b.ok ? "设置已保存" : (a.msg || b.msg || "部分保存失败"), a.ok && b.ok);
-      $("#saveNote").textContent = "保存时间 " + new Date().toLocaleTimeString();
+      const ok = a.ok && b.ok;
+      toast(ok ? "设置已保存" : [a,b].filter(x=>!x.ok).map(x=>x.msg).join(" / "), ok);
+      $("#saveNote").textContent = ok ? "保存时间 " + new Date().toLocaleTimeString() : "部分设置未保存";
       await refresh();
     }catch(e){ toast("保存失败：" + e.message, false); }
   });
@@ -582,7 +584,7 @@ td{color:var(--txt)} td.mono{font-family:var(--mono);color:var(--muted);font-siz
       $("#rCache").textContent = d.cached_skips ?? "—";
       const bars = $("#rBars"); bars.innerHTML = "";
       const dist = {};
-      (d.tasks||[]).forEach(t=>{ const k=t.status||"done"; dist[k]=(dist[k]||0)+1; });
+      (d.tasks||[]).forEach(t=>{ const k=t.status||"unknown"; dist[k]=(dist[k]||0)+1; });
       const max = Math.max(1, ...Object.values(dist));
       Object.entries(dist).forEach(([k,v])=>{
         const row=document.createElement("div"); row.className="bar";
@@ -604,7 +606,7 @@ td{color:var(--txt)} td.mono{font-family:var(--mono);color:var(--muted);font-siz
         const a=document.createElement("td"); a.textContent=t.name||"—";
         const b=document.createElement("td");
         const sp=document.createElement("span");
-        const st=t.status||"done";
+        const st=t.status||"unknown";
         sp.className="badge"+(st==="done"?" g":st==="unsupported_pc"?" y":"");
         sp.textContent=st; b.appendChild(sp);
         const c=document.createElement("td"); c.className="mono";

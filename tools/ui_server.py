@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import yaml
 import os
 import re
 import subprocess
@@ -26,6 +28,8 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+from upc.atomic import replace_bytes as _replace_file
 
 UI_FILE = ROOT / "ui" / "index.html"
 LOG_DIR = ROOT / "logs"
@@ -47,6 +51,7 @@ PREF_KEYS = tuple(DEFAULT_PREFS)
 APP_TAG = "unipus-panel"
 
 _lock = threading.Lock()
+_settings_lock = threading.Lock()
 _proc = None
 _proc_started = 0.0
 _proc_rc = None
@@ -65,13 +70,9 @@ def _read_json(path: Path, default):
 
 def _write_json(path: Path, obj) -> bool:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2),
-                       encoding="utf-8")
-        os.replace(tmp, path)
+        _replace_file(path, json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"))
         return True
-    except Exception:  # noqa: BLE001
+    except (OSError, TypeError, ValueError):
         return False
 
 
@@ -109,6 +110,8 @@ _REDACT = (
 
 
 def _safe_line(s: str) -> str:
+    from upc.logutil import mask
+    s = mask(s)
     for rx, rep in _REDACT:
         s = rx.sub(rep, s)
     return s
@@ -138,6 +141,8 @@ def build_state() -> dict:
     nav = r.get("navigation") or {}
     prog = _read_json(PROGRESS_FILE, {}) or {}
     leaves = prog.get("leaves", {}) if isinstance(prog, dict) else {}
+    if not isinstance(leaves, dict):
+        leaves = {}
     cached = sum(1 for v in leaves.values()
                  if isinstance(v, dict) and v.get("status") == "unsupported_pc")
 
@@ -147,7 +152,7 @@ def build_state() -> dict:
         dist = {}
         for t in (rep.get("tasks") or []):
             if isinstance(t, dict):
-                s = str(t.get("status") or "done")
+                s = str(t.get("status") or "unknown")
                 dist[s] = dist.get(s, 0) + 1
         summary = {
             "has_data": True,
@@ -198,16 +203,19 @@ def _clamp(v, lo, hi, default):
 
 def _watch(proc):
     """记录退出码；不阻塞 HTTP 线程。"""
-    global _proc_rc
+    global _proc_rc, _stdout_fp
     rc = proc.wait()
     with _lock:
+        if proc is not _proc:
+            return
         _proc_rc = rc
-    try:
-        if _stdout_fp:
-            _stdout_fp.write(f"===== 结束，退出码 {rc} =====\n")
-            _stdout_fp.flush()
-    except Exception:  # noqa: BLE001
-        pass
+        stream, _stdout_fp = _stdout_fp, None
+        if stream is not None:
+            try:
+                with stream:
+                    stream.write(f"===== 结束，退出码 {rc} =====\n")
+            except (OSError, ValueError):
+                pass
 
 
 def start_study(opts: dict) -> dict:
@@ -260,11 +268,14 @@ def start_study(opts: dict) -> dict:
         try:
             _proc = subprocess.Popen(cmd, **kw)
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "msg": f"启动失败：{type(exc).__name__}: {exc}"}
+            _stdout_fp.close()
+            _stdout_fp = None
+            return {"ok": False, "msg": f"启动失败：{type(exc).__name__}"}
         _proc_started, _proc_rc = time.time(), None
-        pid = _proc.pid
+        proc = _proc
+        pid = proc.pid
         shown = " ".join(cmd[2:])
-    threading.Thread(target=_watch, args=(_proc,), daemon=True).start()
+    threading.Thread(target=_watch, args=(proc,), daemon=True).start()
     return {"ok": True, "pid": pid, "msg": "已启动", "cmd": shown}
 
 
@@ -295,7 +306,9 @@ def stop_study() -> dict:
             p.wait(timeout=3)
         except Exception:  # noqa: BLE001
             pass
-    return {"ok": True, "msg": "已强制结束任务（连同其拉起的浏览器进程）"}
+    if p.poll() is None:
+        return {"ok": False, "msg": "任务仍在运行，停止失败"}
+    return {"ok": True, "msg": "任务进程已结束"}
 
 
 # ---------------------------------------------------------------- 配置写入
@@ -304,6 +317,11 @@ _RULE_NUM_KEYS = ("ttl_days", "goto_retries", "backoff_ms",
 
 
 def save_prefs(opts: dict) -> dict:
+    with _settings_lock:
+        return _save_prefs(opts)
+
+
+def _save_prefs(opts: dict) -> dict:
     p = load_prefs()
     for k in PREF_KEYS:
         if k in opts:
@@ -315,41 +333,56 @@ def save_prefs(opts: dict) -> dict:
     p["auto_start"] = bool(p.get("auto_start"))
     p["redo"] = bool(p.get("redo"))
     p["retry_manual"] = bool(p.get("retry_manual"))
-    _write_json(PREFS_FILE, p)
+    if not _write_json(PREFS_FILE, p):
+        return {"ok": False, "msg": "偏好设置未保存"}
     return {"ok": True, "prefs": p}
 
 
 def update_rules(opts: dict) -> dict:
     """只替换允许的数值键，保留 yaml 里的注释和结构。"""
-    try:
-        # 用 bytes 读写，保持原文件的换行风格（否则 Windows 上 LF 会被写成 CRLF）
-        text = RULES_FILE.read_bytes().decode("utf-8")
-    except Exception:  # noqa: BLE001
-        return {"ok": False, "msg": "规则文件读不到"}
-    for key in _RULE_NUM_KEYS:
-        if key not in opts:
-            continue
+    with _settings_lock:
         try:
-            num = float(opts[key])
-        except (TypeError, ValueError):
-            continue
-        if num < 0:
-            continue
-        val = f"{num:g}"
-        # [ \t] 而不是 \s：\s 会跨行，可能吃掉上一行的空行
-        text = re.sub(rf"(?m)^([ \t]*{key}:[ \t]*)[^\s#]+",
-                      lambda m, v=val: m.group(1) + v, text, count=1)
-    if "enabled" in opts:
-        val = "true" if bool(opts["enabled"]) else "false"
-        text = re.sub(r"(?m)^([ \t]*enabled:[ \t]*)[^\s#]+",
-                      lambda m, v=val: m.group(1) + v, text, count=1)
-    try:
-        tmp = RULES_FILE.with_name(RULES_FILE.name + ".tmp")
-        tmp.write_bytes(text.encode("utf-8"))
-        os.replace(tmp, RULES_FILE)
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "msg": f"写入失败：{type(exc).__name__}"}
-    return {"ok": True, "msg": "规则已保存（下次运行生效）"}
+            text = RULES_FILE.read_bytes().decode("utf-8")
+            root = yaml.compose(text, Loader=yaml.SafeLoader)
+            changes = []
+            for key in (*_RULE_NUM_KEYS, "enabled"):
+                if key not in opts:
+                    continue
+                value = opts[key]
+                if key == "enabled":
+                    if not isinstance(value, bool):
+                        raise ValueError(key)
+                    val = str(value).lower()
+                else:
+                    num = float(value)
+                    if not math.isfinite(num) or num < 0 or isinstance(value, bool):
+                        raise ValueError(key)
+                    if key != "ttl_days" and not num.is_integer():
+                        raise ValueError(key)
+                    val = str(int(num)) if num.is_integer() else str(num)
+                section = "resume" if key in ("ttl_days", "enabled") else "navigation"
+                node = root
+                for name in (section, key):
+                    if not isinstance(node, yaml.MappingNode):
+                        raise ValueError(name)
+                    node, = [v for k, v in node.value if k.value == name]
+                if not isinstance(node, yaml.ScalarNode):
+                    raise ValueError(key)
+                a, b = node.start_mark.index, node.end_mark.index
+                if a == b or text[a] in "&*!":
+                    raise ValueError(key)
+                changes.append((a, b, val))
+            if not changes:
+                raise ValueError("empty")
+            for a, b, val in sorted(changes, reverse=True):
+                text = text[:a] + val + text[b:]
+            yaml.safe_load(text)
+            _replace_file(RULES_FILE, text.encode("utf-8"))
+        except (TypeError, ValueError, OverflowError, yaml.YAMLError):
+            return {"ok": False, "msg": "规则键缺失、重复或值无效，未写入"}
+        except OSError as exc:
+            return {"ok": False, "msg": f"读写失败：{type(exc).__name__}"}
+        return {"ok": True, "msg": "规则已保存（下次运行生效）"}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -361,16 +394,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _host_ok(self) -> bool:
         """拦 DNS 重绑定：Host 不是本机地址的一律拒。"""
-        host = (self.headers.get("Host") or "").split(":")[0]
-        return host in ("127.0.0.1", "localhost", "::1")
+        host = (self.headers.get("Host") or "").lower()
+        return bool(re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?", host))
 
     def _fetch_ok(self) -> bool:
-        """拦浏览器跨站 POST（网页里的 no-cors 表单也能打到本地端口，
-        会越权启动任务/改写规则）。Sec-Fetch-Site 主流浏览器全量发送，
-        缺失视为老客户端放行；same-origin=面板自己；none=地址栏直接打开。
-        """
-        fs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        return fs in ("", "same-origin", "same-site", "none")
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.lower() != "http://" + self.headers.get("Host", "").lower():
+            return False
+        site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        return site in ("", "same-origin", "none")
 
     def _bytes(self, data: bytes, ctype: str, code: int = 200):
         try:
@@ -422,12 +454,15 @@ class Handler(BaseHTTPRequestHandler):
         p = urlparse(self.path).path
         try:
             ln = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(min(ln, 65536)) if ln else b"{}"
-            body = json.loads(raw.decode("utf-8") or "{}")
+            if not 0 <= ln <= 65536:
+                raise ValueError("length")
+            raw = self.rfile.read(ln) if ln else b"{}"
+            body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
-                body = {}
-        except Exception:  # noqa: BLE001
-            body = {}
+                raise ValueError("body")
+        except (ValueError, OSError, RecursionError):
+            self._json({"error": "invalid request"}, 400)
+            return
         if p == "/api/start":
             self._json(start_study(body))
         elif p == "/api/stop":
@@ -560,8 +595,10 @@ def _port_in_use(port: int) -> bool:
 def _find_running(start: int) -> int:
     """扫端口段找本项目的活面板（app 标记 + 项目根双重校验，不认错别的服务）。"""
     import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
     me = str(ROOT).lower()
-    for port in range(start, start + 20):
+
+    def _check(port):
         try:
             with urllib.request.urlopen(
                     f"http://127.0.0.1:{port}/api/health", timeout=0.3) as r:
@@ -569,7 +606,18 @@ def _find_running(start: int) -> int:
                 if d.get("app") == APP_TAG and str(d.get("root", "")).lower() == me:
                     return port
         except Exception:  # noqa: BLE001
-            continue
+            pass
+        return 0
+
+    # 上次用的端口优先命中，省掉一轮扫描
+    last = (_read_json(PORT_FILE, {}) or {}).get("port")
+    if isinstance(last, int) and last and _check(last):
+        return last
+    # 并发探测，避免 20 个端口串行各等 0.3s（最坏 6s 阻塞）
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for port in ex.map(_check, range(start, start + 20)):
+            if port:
+                return port
     return 0
 
 

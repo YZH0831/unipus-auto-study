@@ -16,6 +16,7 @@ U校园 记录学习时长的真实通道
 不是"真实用户行为"。平台风控策略变化时可能失效。
 """
 import json
+import os
 import ssl
 import time
 
@@ -65,7 +66,15 @@ def run(openid, token, tutorial_id, paths, log, interval_s=20,
 
     url = WS_URL.format(uuid=openid, token=token)
     log.info(f"连接时长通道: wss://ucontent.unipus.cn/unipusio/?uuid={openid[:10]}…")
-    ws = websocket.WebSocket(sslopt={"cert_reqs": ssl.CERT_NONE})
+    # ★ 默认强制 TLS 校验：这条通道带 openid/token，关校验等于把凭证
+    #   暴露给中间人。只有显式 opt-out 才降级，并打印明确风险警告。
+    _insecure = str(os.environ.get("UNIPUS_WS_INSECURE", "")).lower() in (
+        "1", "true", "yes", "on")
+    if _insecure:
+        log.warning("⚠ 已按 UNIPUS_WS_INSECURE 关闭 WebSocket TLS 证书校验："
+                    "openid/token 可能被中间人窃取，仅限可信网络临时使用")
+    sslopt = {"cert_reqs": ssl.CERT_NONE if _insecure else ssl.CERT_REQUIRED}
+    ws = websocket.WebSocket(sslopt=sslopt)
     ws.connect(url, timeout=30)
     log.info("WebSocket 已连接")
 
@@ -121,7 +130,7 @@ def run(openid, token, tutorial_id, paths, log, interval_s=20,
                 except Exception:  # noqa: BLE001
                     pass
                 time.sleep(3)
-                ws = websocket.WebSocket(sslopt={"cert_reqs": ssl.CERT_NONE})
+                ws = websocket.WebSocket(sslopt=sslopt)
                 ws.connect(url, timeout=30)
                 ws.send(auth)
                 ws.settimeout(ping_timeout_s)

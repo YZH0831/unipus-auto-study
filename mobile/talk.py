@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import subprocess
+from subprocess import SubprocessError
 import sys
 import time
 import winsound
@@ -35,7 +36,10 @@ TAP_OK = (607, 1431)       # 我知道了
 
 
 def sh(args: list[str], timeout: int = 40) -> bytes:
-    return subprocess.run([ADB] + args, capture_output=True, timeout=timeout).stdout
+    proc = subprocess.run([ADB] + args, capture_output=True, timeout=timeout)
+    if proc.returncode:
+        raise OSError(f"ADB 失败 ({proc.returncode})")
+    return proc.stdout
 
 
 def tap(pt: tuple[int, int]) -> None:
@@ -45,6 +49,8 @@ def tap(pt: tuple[int, int]) -> None:
 def dump_texts() -> str:
     r = subprocess.run([PY, "-X", "utf8", str(BASE / "mobile_uia.py"), "texts"],
                        capture_output=True, timeout=60)
+    if r.returncode:
+        raise OSError(f"界面读取失败 ({r.returncode})")
     return (r.stdout or b"").decode("utf-8", "replace")
 
 
@@ -72,7 +78,7 @@ def make_audio(text: str, tag: str) -> tuple[Path, float]:
                    check=True, capture_output=True, timeout=90)
     out = subprocess.run([FFPROBE, "-v", "error", "-show_entries",
                           "format=duration", "-of", "default=nw=1:nk=1", str(wav)],
-                         capture_output=True, text=True).stdout.strip()
+                         capture_output=True, text=True, check=True, timeout=30).stdout.strip()
     return wav, float(out or 0)
 
 
@@ -97,7 +103,7 @@ def ensure_ready(max_round: int = 4) -> str:
     return detect()
 
 
-def send_seg(wav: Path, idx: int, total: int) -> bool:
+def send_seg(wav: Path, idx: int, total: int, *, retry=True) -> bool:
     print(f"\n--- 第 {idx}/{total} 句 ---")
     st = ensure_ready()
     if st == "idle":
@@ -120,8 +126,11 @@ def send_seg(wav: Path, idx: int, total: int) -> bool:
     if st == "error":
         tap(TAP_OK)
         time.sleep(1.2)
+        if not retry:
+            print("   [!] 录音重试失败，停止")
+            return False
         print("   [!] 录音失败，重试一次")
-        return send_seg(wav, idx, total)
+        return send_seg(wav, idx, total, retry=False)
     if st != "preview":
         print(f"   [!] 结束后状态异常({st})")
         return False
@@ -134,11 +143,24 @@ def send_seg(wav: Path, idx: int, total: int) -> bool:
         time.sleep(1.0)
         print("   [!] 发送后报录音失败")
         return False
-    print(f"   已发送，状态={st}")
+    if st != "idle":
+        print(f"   发送未确认，状态={st}")
+        return False
+    print("   发送后已回到待录音状态")
     return True
 
 
 def main() -> int:
+    try:
+        return _run()
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, SubprocessError, ValueError, IndexError) as exc:
+        print(f"设备任务失败 ({type(exc).__name__})")
+        return 1
+
+
+def _run() -> int:
     a = sys.argv[1:]
     if not a:
         print(__doc__)
@@ -151,6 +173,8 @@ def main() -> int:
         segs = [s.strip() for s in a[0].split("|") if s.strip()]
         wait = float(a[1]) if len(a) > 1 else 14.0
 
+    if not segs:
+        return 1
     print(f"共 {len(segs)} 句，轮间等 {wait}s，预生成音频…")
     items = []
     for i, s in enumerate(segs, 1):
@@ -159,7 +183,8 @@ def main() -> int:
         items.append(wav)
 
     for i, wav in enumerate(items, 1):
-        send_seg(wav, i, len(items))
+        if not send_seg(wav, i, len(items)):
+            return 1
         if i < len(items):
             time.sleep(wait)
 

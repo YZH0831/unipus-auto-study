@@ -61,6 +61,19 @@ def check_deps():
             ok = False
     except Exception:  # noqa: BLE001
         add(WARN, "playwright 版本读取失败（不影响使用）")
+    # 这两项在 requirements 里容易被漏装，缺了会静默失效（解密/TTS）
+    try:
+        from Crypto.Cipher import AES  # noqa: F401
+        add(OK, "pycryptodome（AES 解密可用）")
+    except ImportError:
+        add(FAIL, "缺少 pycryptodome", "两遍满分答题的解密会静默失效：pip install pycryptodome")
+        ok = False
+    try:
+        import edge_tts  # noqa: F401
+        add(OK, "edge-tts（口语 TTS 可用）")
+    except ImportError:
+        add(FAIL, "缺少 edge-tts", "口语自动发音会静默失效：pip install edge-tts")
+        ok = False
     return ok
 
 

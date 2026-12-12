@@ -104,7 +104,9 @@ def decide(options, transcript, stem="", hi=0.85, lo=0.62):
         # 逐字匹配必然偏低）。这时仍要选一个：不提交就拿不到标准答案，
         # 而第二遍可以用题库一次满分。所以这里选最高分作为"试探"。
         best_i, best_s = max(scores, key=lambda x: x[1])
-        if multi is False:
+        # ★ 无任何转录支撑时（所有得分为 0），绝不能按 best_s - 0.05
+        #   把全部选项选进去——那会退化成"全选"，既错又容易被风控识别。
+        if best_s <= 0.01 or multi is False:
             picked = [best_i]
         else:
             picked = [i for i, s in scores if s >= best_s - 0.05]

@@ -35,8 +35,11 @@ def _merge(base: dict, over: dict) -> dict:
     for k, v in (over or {}).items():
         if k not in out:
             continue
-        if isinstance(out[k], dict) and isinstance(v, dict):
-            out[k] = _merge(out[k], v)
+        if isinstance(out[k], dict):
+            if isinstance(v, dict):
+                out[k] = _merge(out[k], v)
+        elif isinstance(out[k], list) and not isinstance(v, list):
+            continue
         else:
             out[k] = v
     return out
@@ -74,7 +77,10 @@ def load(force: bool = False) -> dict:
         res["ttl_days"] = max(0.0, float(res.get("ttl_days", 7)))
     except (TypeError, ValueError):
         res["ttl_days"] = 7.0
-    res["enabled"] = bool(res.get("enabled", True))
+    enabled = res["enabled"]
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() not in ("false", "no", "off", "0", "")
+    res["enabled"] = bool(enabled)
     res["path"] = str(res.get("path") or "state/progress.json")
     _CACHE = data
     return data

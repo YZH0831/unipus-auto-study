@@ -1,0 +1,65 @@
+name: Offline regression tests
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.10', '3.13']
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Offline pytest including strict known defects
+        run: python -m pytest -q --tb=short --junitxml="${{ runner.temp }}/offline.xml"
+      - name: List every unresolved defect in the job summary
+        if: always()
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          report = Path(os.environ["RUNNER_TEMP"]) / "offline.xml"
+          cases = ET.parse(report).findall(".//testcase")
+          defects = []
+          skipped = 0
+          for case in cases:
+              node = case.find("skipped")
+              if node is None:
+                  continue
+              if node.get("type") == "pytest.xfail":
+                  defects.append((node.get("message"), case.get("name")))
+              else:
+                  skipped += 1
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              print(f"## {len(cases)} collected · {len(defects)} known failures · {skipped} skipped", file=out)
+              for reason, name in sorted(defects):
+                  print(f"- {reason} — {name}", file=out)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/offline.xml
+          if-no-files-found: error

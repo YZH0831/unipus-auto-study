@@ -4,7 +4,10 @@
 用法：python tools/package.py
 产物：dist/unipus-auto-study-v<版本>.zip
 """
+import argparse
 import fnmatch
+import os
+import tempfile
 import sys
 import zipfile
 from pathlib import Path
@@ -32,8 +35,7 @@ INCLUDE = [
     "tools/*.py",
     "tests/*.py",
     "docs/*.md",
-    "data/.gitkeep",
-    "state/.gitkeep",
+    "data/page_rules.yaml",
 ]
 
 EXCLUDE = [
@@ -49,15 +51,17 @@ def version():
 
 
 def main():
+    parser = argparse.ArgumentParser(description="按白名单构建分发包")
+    parser.add_argument("--list", action="store_true", help="只列出归档路径")
+    args = parser.parse_args()
     ver = version()
     out_dir = ROOT / "dist"
-    out_dir.mkdir(exist_ok=True)
     out = out_dir / f"unipus-auto-study-v{ver}.zip"
 
     files = []
     for pattern in INCLUDE:
         for p in ROOT.glob(pattern):
-            if not p.is_file():
+            if not p.is_file() or p.is_symlink() or p.resolve() != p.absolute():
                 continue
             rel = p.relative_to(ROOT).as_posix()
             if any(fnmatch.fnmatch(rel, ex) or fnmatch.fnmatch(p.name, ex)
@@ -65,34 +69,40 @@ def main():
                 continue
             files.append((p, rel))
 
-    # 保留空目录占位
-    for d in ("data", "state", "logs", "output"):
-        (ROOT / d).mkdir(exist_ok=True)
-        keep = ROOT / d / ".gitkeep"
-        if not keep.exists():
-            keep.write_text("", encoding="utf-8")
-        rel = f"{d}/.gitkeep"
-        if not any(r == rel for _, r in files):
-            files.append((keep, rel))
-
-    if not files:
-        print("没有要打包的文件")
-        return 1
-
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p, rel in sorted(files, key=lambda x: x[1]):
-            zf.write(p, f"unipus-auto-study/{rel}")
-
-    # 自检：关键文件缺一即失败（曾因白名单漏掉 mobile/ 导致分发包缺手机端功能）
-    with zipfile.ZipFile(out) as zf:
-        names = set(zf.namelist())
-    required = ["unipus-auto-study/main.py", "unipus-auto-study/requirements.txt",
-                "unipus-auto-study/upc/__init__.py", "unipus-auto-study/mobile/auto_twai.py"]
-    missing = [n for n in required if n not in names]
+    # 虚拟空占位不读取用户目录，也无需在源目录创建文件。
+    files.extend((None, f"{name}/.gitkeep") for name in ("data", "state", "logs", "output"))
+    files.sort(key=lambda item: item[1])
+    required = {"main.py", "requirements.txt", "upc/__init__.py", "upc/atomic.py", "mobile/auto_twai.py",
+                "mobile/talk.py", "mobile/mobile_uia.py", "mobile/adbenv.py", "ui/index.html",
+                "config.example.yaml", "data/page_rules.yaml", "tools/ui_server.py",
+                "setup.bat", "start.bat", "run.bat", "VERSION"}
+    missing = required.difference(rel for _, rel in files)
     if missing:
-        print(f"[ FAIL ] 分发包缺关键文件：{missing}")
-        out.unlink(missing_ok=True)
+        print(f"[ FAIL ] 分发包缺关键文件：{sorted(missing)}")
         return 2
+    if args.list:
+        for _, rel in files:
+            print(rel)
+        return 0
+
+    out_dir.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out_dir, delete=False, suffix=".tmp") as f:
+        tmp = Path(f.name)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path, rel in files:
+                member = f"unipus-auto-study/{rel}"
+                if path is None:
+                    zf.writestr(member, b"")
+                else:
+                    zf.write(path, member)
+        with zipfile.ZipFile(tmp) as zf:
+            if zf.testzip() or zf.namelist() != [f"unipus-auto-study/{r}" for _, r in files]:
+                print("[ FAIL ] 分发包完整性校验失败")
+                return 2
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
 
     size = out.stat().st_size / 1024
     print(f"[ OK ] 打包完成：{out}")

@@ -21,7 +21,7 @@ def pick_main(session, urls):
     best, best_len = None, 0
     for u in urls:
         try:
-            r = session.head(u, timeout=15, verify=False, allow_redirects=True)
+            r = session.head(u, timeout=15, verify=True, allow_redirects=True)
             n = int(r.headers.get("content-length") or 0)
             if n > best_len:
                 best, best_len = u, n
@@ -83,40 +83,42 @@ def main():
     print("模型就绪")
 
     session = requests.Session()
-    session.verify = False
-    ok = 0
-    for i, k in enumerate(todo, 1):
-        rec = idx[k]
-        url, size = pick_main(session, rec["audio"])
-        if not url:
-            print(f"  [{i}/{len(todo)}] {rec['name']} 无可用音频")
-            continue
-        ext = ".mp3"
-        local = cache / (k + ext)
-        try:
-            if not local.exists():
-                r = session.get(url, timeout=120, verify=False)
-                r.raise_for_status()
-                local.write_bytes(r.content)
-            segments, info = model.transcribe(
-                str(local), language="en", beam_size=1, vad_filter=True)
-            text = " ".join(s.text.strip() for s in segments).strip()
-            done[k] = {"name": rec.get("name"), "micro_idx": rec.get("micro_idx"),
-                       "type": rec.get("type"), "audio": url,
-                       "size": size, "text": text,
-                       "options": rec.get("options") or []}
-            ok += 1
-            print(f"  [{i}/{len(todo)}] {rec['name'][:20]:<22} "
-                  f"{len(text):>5} 字符 | {text[:60]}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"  [{i}/{len(todo)}] {rec['name'][:20]} 失败: {str(exc)[:80]}")
-        # 每轮落盘，防中断丢进度
-        if i % 3 == 0:
-            dst.write_text(json.dumps(done, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        ok = 0
+        for i, k in enumerate(todo, 1):
+            rec = idx[k]
+            url, size = pick_main(session, rec["audio"])
+            if not url:
+                print(f"  [{i}/{len(todo)}] {rec['name']} 无可用音频")
+                continue
+            ext = ".mp3"
+            local = cache / (k + ext)
+            try:
+                if not local.exists():
+                    r = session.get(url, timeout=120, verify=True)
+                    r.raise_for_status()
+                    local.write_bytes(r.content)
+                segments, info = model.transcribe(
+                    str(local), language="en", beam_size=1, vad_filter=True)
+                text = " ".join(s.text.strip() for s in segments).strip()
+                done[k] = {"name": rec.get("name"), "micro_idx": rec.get("micro_idx"),
+                           "type": rec.get("type"), "audio": url,
+                           "size": size, "text": text,
+                           "options": rec.get("options") or []}
+                ok += 1
+                print(f"  [{i}/{len(todo)}] {rec['name'][:20]:<22} "
+                      f"{len(text):>5} 字符 | {text[:60]}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"  [{i}/{len(todo)}] {rec['name'][:20]} 失败: {str(exc)[:80]}")
+            # 每轮落盘，防中断丢进度
+            if i % 3 == 0:
+                dst.write_text(json.dumps(done, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    dst.write_text(json.dumps(done, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n完成 {ok} 个，累计 {len(done)} → {dst}")
-    return 0
+        dst.write_text(json.dumps(done, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\n完成 {ok} 个，累计 {len(done)} → {dst}")
+        return 0
+    finally:
+        session.close()
 
 
 if __name__ == "__main__":

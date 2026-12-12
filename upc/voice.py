@@ -63,7 +63,7 @@ JS_PATCH_GUM = r"""
   if (!window.__ttsOrigGum) {
     window.__ttsOrigGum = md.getUserMedia.bind(md);
   }
-  let ctx = null, buf = null;
+  let ctx = null, buf = null, lastB64 = null;
   md.getUserMedia = async (constraints) => {
     try {
       if (!window.__ttsB64) return window.__ttsOrigGum(constraints);
@@ -71,11 +71,14 @@ JS_PATCH_GUM = r"""
         return window.__ttsOrigGum(constraints);
       }
       ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      // ★ 同页多题会换 __ttsB64；不比对就复用旧 buf 会把上一题的音频放出来
+      if (buf && lastB64 !== window.__ttsB64) { buf = null; }
       if (!buf) {
         const bin = atob(window.__ttsB64);
         const arr = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
         buf = await ctx.decodeAudioData(arr.buffer);
+        lastB64 = window.__ttsB64;
       }
       const dest = ctx.createMediaStreamDestination();
       const src = ctx.createBufferSource();

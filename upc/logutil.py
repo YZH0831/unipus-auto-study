@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 
 _SECRET_PATTERNS = [
+    (re.compile(r"""(?i)(\b(?:authorization|(?:set-)?cookie)["']?\s*[:=]\s*)[^\r\n]+"""), r"\1***"),
+    (re.compile(r"""(?i)(\b(?:api[_-]?key|(?:access[_-]?)?token|password|passwd|pwd|ticket|secret)["']?\s*[:=]\s*)(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;]+)"""), r"\1***"),
     (re.compile(r"(sk-[A-Za-z0-9_\-]{6})[A-Za-z0-9_\-]+"), r"\1***"),
     (re.compile(r"(?i)(api[_-]?key\s*[=:]\s*)[^\s,;'\"]+"), r"\1***"),
     (re.compile(r"(?i)(token\s*[=:]\s*)[^\s,;'\"]+"), r"\1***"),

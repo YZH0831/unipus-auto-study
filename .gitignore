@@ -7,6 +7,8 @@ __pycache__/
 # ---- 个人数据：绝不提交 ----
 config.yaml
 config.yaml.bak
+config.yaml.webbak*
+config.yaml.bak-*
 # state/ 下含登录态、会话 cookie、进度、UI 浏览器资料（ui_profile/ 里有 Cookies），
 # 因此整目录排除，只保留一个占位文件。
 state/*

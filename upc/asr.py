@@ -41,7 +41,7 @@ def _pick_main(session, urls):
     best, best_len = None, 0
     for u in urls:
         try:
-            r = session.head(u, timeout=15, verify=False, allow_redirects=True)
+            r = session.head(u, timeout=15, verify=True, allow_redirects=True)
             n = int(r.headers.get("content-length") or 0)
             if n > best_len:
                 best, best_len = u, n
@@ -93,37 +93,39 @@ def transcribe_leaf(page, log, leaf_id, name="", max_seconds=240):
     known = {v.get("audio"): v.get("text") for v in cache.values() if v.get("audio")}
     import requests
     session = requests.Session()
-    session.verify = False
-    url, size = _pick_main(session, urls)
-    if url and known.get(url):
-        text = known[url]
-        cache[leaf_id] = {"name": name, "audio": url, "text": text}
-        save_cache(cache)
-        _MEM[leaf_id] = text
-        log.info(f"    音频已转录过（复用），{len(text)} 字符")
-        return text
-
-    if not url:
-        return ""
-    log.info(f"    开始本地转录（{size // 1024 if size else '?'} KB）…")
     try:
-        cache_dir = ROOT / "data" / "audio_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        local = cache_dir / f"{abs(hash(url)) & 0xFFFFFFFF:x}.mp3"
-        if not local.exists():
-            r = session.get(url, timeout=180, verify=False)
-            r.raise_for_status()
-            local.write_bytes(r.content)
-        model = _model()
-        segments, _info = model.transcribe(
-            str(local), language="en", beam_size=1, vad_filter=True)
-        text = " ".join(s.text.strip() for s in segments).strip()
-        if text:
+        url, size = _pick_main(session, urls)
+        if url and known.get(url):
+            text = known[url]
             cache[leaf_id] = {"name": name, "audio": url, "text": text}
             save_cache(cache)
             _MEM[leaf_id] = text
-            log.info(f"    转录完成 {len(text)} 字符：{text[:60]}")
-        return text
-    except Exception as exc:  # noqa: BLE001
-        log.warning(f"    转录失败: {str(exc)[:90]}")
-        return ""
+            log.info(f"    音频已转录过（复用），{len(text)} 字符")
+            return text
+
+        if not url:
+            return ""
+        log.info(f"    开始本地转录（{size // 1024 if size else '?'} KB）…")
+        try:
+            cache_dir = ROOT / "data" / "audio_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            local = cache_dir / f"{abs(hash(url)) & 0xFFFFFFFF:x}.mp3"
+            if not local.exists():
+                r = session.get(url, timeout=180, verify=True)
+                r.raise_for_status()
+                local.write_bytes(r.content)
+            model = _model()
+            segments, _info = model.transcribe(
+                str(local), language="en", beam_size=1, vad_filter=True)
+            text = " ".join(s.text.strip() for s in segments).strip()
+            if text:
+                cache[leaf_id] = {"name": name, "audio": url, "text": text}
+                save_cache(cache)
+                _MEM[leaf_id] = text
+                log.info(f"    转录完成 {len(text)} 字符：{text[:60]}")
+            return text
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"    转录失败: {str(exc)[:90]}")
+            return ""
+    finally:
+        session.close()

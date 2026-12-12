@@ -55,17 +55,21 @@ class BrowserSession:
         self._owned = True          # False = attach 模式，不负责关闭浏览器
         self.pw = sync_playwright().start()
 
-        if cfg.browser.mode == "attach":
-            self._attach()
-        else:
-            self._launch()
+        try:
+            if cfg.browser.mode == "attach":
+                self._attach()
+            else:
+                self._launch()
 
-        self.context.set_default_timeout(int(cfg.browser.page_timeout_ms))
-        self.page = self._pick_page()
-        self.page.on("dialog", self._on_dialog)
-        self.humanizer = None
-        log.info(f"浏览器就绪 | 模式={cfg.browser.mode} channel={self._channel_used} "
-                 f"headless={cfg.browser.headless}")
+            self.context.set_default_timeout(int(cfg.browser.page_timeout_ms))
+            self.page = self._pick_page()
+            self.page.on("dialog", self._on_dialog)
+            self.humanizer = None
+            log.info(f"浏览器就绪 | 模式={cfg.browser.mode} channel={self._channel_used} "
+                     f"headless={cfg.browser.headless}")
+        except BaseException:
+            self._release()
+            raise
 
     # ------------------------------------------------------------- 启动
     def _ctx_kwargs(self):
@@ -116,6 +120,9 @@ class BrowserSession:
                 self.context = self.browser.new_context(**self._ctx_kwargs())
                 return
             except Exception as exc:  # noqa: BLE001
+                if getattr(self, "browser", None) is not None:
+                    self._cleanup("启动失败的浏览器", self.browser.close)
+                    self.browser = None
                 last_err = exc
                 self.log.warning(f"以 {ch} 启动失败: {str(exc)[:120]}")
         # 兜底：playwright 自带 chromium
@@ -149,6 +156,7 @@ class BrowserSession:
         self._owned = False
         self._channel_used = "attached"
         if not self.browser.contexts:
+            self._own_context = True
             self.context = self.browser.new_context(
                 user_agent=UA, locale="zh-CN", timezone_id="Asia/Shanghai"
             )
@@ -303,20 +311,29 @@ class BrowserSession:
         return False
 
     # --------------------------------------------------------- 收尾
-    def close(self):
+    def _cleanup(self, step, fn):
         try:
-            self.save_state()
-        except Exception:  # noqa: BLE001
-            pass
-        if not self._owned:
-            try:
-                self.pw.stop()
-            except Exception:  # noqa: BLE001
-                pass
+            fn()
+        except Exception as exc:
+            if getattr(self, "log", None):
+                self.log.warning(f"{step}清理失败 ({type(exc).__name__})")
+
+    def _release(self):
+        if getattr(self, "_closed", False):
             return
-        for fn in (lambda: self.context.close(), lambda: self.browser.close(),
-                   lambda: self.pw.stop()):
+        self._closed = True
+        if getattr(self, "page", None) is not None:
+            self._cleanup("对话框监听器",
+                          lambda: self.page.remove_listener("dialog", self._on_dialog))
+        if (self._owned or getattr(self, "_own_context", False)) and getattr(self, "context", None):
+            self._cleanup("浏览器上下文", self.context.close)
+        if self._owned and getattr(self, "browser", None):
+            self._cleanup("浏览器", self.browser.close)
+        self._cleanup("Playwright", self.pw.stop)
+
+    def close(self):
+        if not getattr(self, "_closed", False):
             try:
-                fn()
-            except Exception:  # noqa: BLE001
-                pass
+                self._cleanup("保存浏览器状态", self.save_state)
+            finally:
+                self._release()

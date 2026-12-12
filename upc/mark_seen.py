@@ -92,6 +92,9 @@ def mark_seen(page, log, group_id, hdr=None, base=None, course_id=""):
         return False
     # 课程实例必须以当前页面为准，不能用缓存模板里那本书的
     cid = course_id or _course_id_from_page(page)
+    if not cid:
+        log.warning("    当前课程身份不明，跳过标记")
+        return False
     cached_cid = str(base.get("courseId") or "")
     if cid and cid != cached_cid:
         base = dict(base)

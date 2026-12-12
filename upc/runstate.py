@@ -1,19 +1,61 @@
 # -*- coding: utf-8 -*-
 """本地断点续跑快照（state/progress.json，已在 .gitignore 里）。
 
-只记住一类结论：**平台明确说 PC 端不支持的叶子**。这类项无论跑多少遍都不会
-变蓝，每轮都要重新打开页面扫一遍才判定；本地记住后下次连页面都不打开。
-其余状态一律以平台自己的 pass 为准，绝不因为本地缓存而漏刷。
-
+目录快照与断点缓存共用同一文件。更新前加锁并重读，保留其他入口的字段。
 写盘用 tmp + os.replace 原子替换，Ctrl+C / 崩溃都不会留下半截 JSON。
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from functools import wraps
 import json
 import os
 import re
 import time
 from pathlib import Path
+
+from .atomic import replace_bytes
+
+
+@contextmanager
+def _locked(path):
+    """同一路径的协作写入者锁定独立文件，避免 replace 后锁住旧文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _update(method):
+    @wraps(method)
+    def update(self, *args, **kwargs):
+        if not self.enabled:
+            # 停用磁盘缓存仍要保留本轮的失败上限。
+            return method(self, *args, **kwargs) if method.__name__ == "count_fail" else 0
+        previous = self.data
+        try:
+            with _locked(self.path):
+                self.data = self._read()
+                return method(self, *args, **kwargs)
+        except (OSError, ValueError) as exc:
+            self.data = previous
+            if self.log:
+                self.log.warning(f"进度更新失败，已保留原文件 ({type(exc).__name__})")
+            return False
+    return update
 
 
 class RunState:
@@ -32,30 +74,35 @@ class RunState:
         self.enabled = bool(enabled)
         self.log = log
         self.data = {"version": 1, "updated_at": 0, "leaves": {}}
-        self._load()
+        if self.enabled:
+            try:
+                self.data = self._read()
+            except (ValueError, OSError) as exc:
+                if self.log:
+                    self.log.warning(f"无法读取进度，保留原文件 ({type(exc).__name__})")
 
-    def _load(self):
+    def _read(self):
         try:
-            if not self.path.is_file():
-                return
-            d = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(d, dict) and isinstance(d.get("leaves"), dict):
-                self.data = d
-                self.data.setdefault("leaves", {})
-        except Exception as exc:  # noqa: BLE001  坏文件当空，绝不让主流程起不来
-            if self.log:
-                self.log.debug(f"本地进度缓存损坏，已忽略：{type(exc).__name__}")
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = {}
+        if (not isinstance(data, dict) or not isinstance(data.get("leaves", {}), dict)
+                or not isinstance(data.get("micros", {}), dict)):
+            raise ValueError("invalid progress structure")
+        data.setdefault("version", 1)
+        data.setdefault("updated_at", 0)
+        data.setdefault("leaves", {})
+        return data
 
     def _save(self):
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2),
-                           encoding="utf-8")
-            os.replace(tmp, self.path)  # 原子替换
-        except Exception as exc:  # noqa: BLE001
-            if self.log:
-                self.log.debug(f"进度缓存写入失败（不影响刷课）：{type(exc).__name__}")
+        if not self.enabled:
+            return
+        replace_bytes(self.path, json.dumps(self.data, ensure_ascii=False, indent=2).encode("utf-8"))
+
+    @_update
+    def save_tree(self, course, items):
+        self.data.update(course=course, items=items)
+        self._save()
 
     def cached_status(self, leaf_id) -> str:
         """返回有效期内缓存的跳过状态（''=没缓存）。
@@ -101,6 +148,7 @@ class RunState:
             return False
         return ts > 0 and (time.time() - ts) < self.ttl
 
+    @_update
     def burn_retry(self, micro_key, name: str = ""):
         """记下「这一节真播重做也没点亮」，后续轮次不再浪费时长。"""
         if not self.enabled:
@@ -116,6 +164,7 @@ class RunState:
         self.data["updated_at"] = time.time()
         self._save()
 
+    @_update
     def reset_retry_burns(self) -> int:
         """清空「真播重做无效」记忆（平台改版后想再试一次时用）。"""
         n = len(self.data.get("micros") or {})
@@ -129,6 +178,7 @@ class RunState:
     def burned_count(self) -> int:
         return len(self.data.get("micros") or {})
 
+    @_update
     def mark(self, leaf_id, status: str, name: str = ""):
         """每处理完一个叶子就增量落盘，崩溃也能从本地状态续跑。"""
         if not self.enabled:
@@ -145,6 +195,7 @@ class RunState:
         self.data["updated_at"] = time.time()
         self._save()
 
+    @_update
     def count_fail(self, leaf_id, name: str = "") -> int:
         """记一次「未完成」失败，返回累计失败次数（三振出局的核心计数）。
 
@@ -164,8 +215,9 @@ class RunState:
         self._save()
         return int(rec["fails"])
 
+    @_update
     def seed_fails_from_dumps(self, dump_dir, log=None) -> int:
-        """把历史失败现场（output/unknown_*.json、incomplete_*.json）折算成失败计数。
+        """把历史失败现场（output/incomplete_*.json）折算成失败计数。
 
         现场 dump 是过去失败的铁证：这些叶子已经反复重做过、圈仍不蓝。
         给它们预置 2 振在身——本次运行若再次失败立即三振出局（needs_manual）；
@@ -174,7 +226,7 @@ class RunState:
         """
         if not self.enabled:
             return 0
-        pat = re.compile(r"^(?:unknown|incomplete)_(.+)\.json$")
+        pat = re.compile(r"^incomplete_(.+)\.json$")
         n = 0
         try:
             for f in Path(dump_dir).glob("*.json"):
@@ -204,6 +256,7 @@ class RunState:
                          "再失败 1 次即出局跳过")
         return n
 
+    @_update
     def reset_manual(self) -> int:
         """解除全部 needs_manual（三振出局）标记，让这些叶子重新尝试。
 
@@ -221,6 +274,7 @@ class RunState:
             self._save()
         return n
 
+    @_update
     def reset_pc_unsupported(self) -> int:
         """解除全部 unsupported_pc（判成「PC 端做不了」）标记。
 
@@ -238,8 +292,10 @@ class RunState:
             self._save()
         return n
 
+    @_update
     def clear(self):
-        self.data = {"version": 1, "updated_at": time.time(), "leaves": {}}
+        self.data.update(updated_at=time.time(), leaves={})
+        self.data.pop("micros", None)
         self._save()
 
     @property

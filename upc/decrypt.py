@@ -15,36 +15,49 @@
                {mode: ECB, padding: ZeroPadding}).toString(Utf8);
     }
 
-key = "1a2b3c4d" + t，t 是接口返回的 k（content 用 k，analysis 用 dayKey），
-长度补齐到 16 字节即 AES-128-ECB。
+key = "1a2b3c4d" + t，t 是接口返回的 k（content 用 k，analysis 用 dayKey）。
+注意：代码不做补齐，密钥字节长度必须恰好是 16/24/32 之一。
 """
 import json
+import logging
 
+_log = logging.getLogger(__name__)
 _PREFIX = "unipus."
 
 
-def decrypt(text, k=""):
-    """解密 unipus.<hex>；失败返回 None。"""
+def _fail(reason, log=None):
+    """统一失败出口：不再静默 None，日志只记长度/类型，不泄露原文。"""
+    msg = f"[decrypt] 解密失败：{reason}"
+    if log is not None:
+        log.warning(msg)
+    else:
+        _log.warning(msg)
+    return None
+
+
+def decrypt(text, k="", log=None):
+    """解密 unipus.<hex>；失败返回 None 并输出可诊断原因。"""
     if not text or not isinstance(text, str):
-        return None
+        return _fail("密文为空或类型不是 str", log)
     if not text.startswith(_PREFIX):
         return text                      # 明文直接返回
     key = ("1a2b3c4d" + (k or "")).encode("utf-8")
     if len(key) not in (16, 24, 32):
-        return None
+        return _fail(f"密钥字节长度 {len(key)} 非 16/24/32"
+                     f"（k 长度 {len(k or '')}）——平台可能改版", log)
     try:
         raw = bytes.fromhex(text[len(_PREFIX):])
     except ValueError:
-        return None
+        return _fail(f"密文 hex 非法（hex 长度 {len(text) - len(_PREFIX)}）", log)
     try:
         from Crypto.Cipher import AES
     except ImportError:
-        return None
+        return _fail("缺少 pycryptodome，请执行 pip install pycryptodome", log)
     try:
         plain = AES.new(key, AES.MODE_ECB).decrypt(raw).rstrip(b"\x00")
         return plain.decode("utf-8")
-    except Exception:  # noqa: BLE001
-        return None
+    except Exception as exc:  # noqa: BLE001
+        return _fail(f"AES 解密异常 {type(exc).__name__}（密文长度 {len(raw)}）", log)
 
 
 def parse_answers(analysis_cipher, day_key):

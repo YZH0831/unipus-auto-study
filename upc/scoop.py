@@ -263,7 +263,7 @@ def pick_scoop(page, log, idx, answer, tries: int = 2) -> bool:
 def parse_scoops_from_html(html: str) -> list:
     """从离线 HTML 文本解析下拉空（供单测用，不依赖浏览器）。"""
     out = []
-    for m in re.finditer(r'<span class="fe-scoop" data-scoop-index="(\d+)">(.*?)</span>\s*(?:<span[^>]*>)?',
+    for m in re.finditer(r'<span class="fe-scoop" data-scoop-index="(\d+)">(.*?)</span>',
                          html or "", re.S):
         idx, chunk = m.group(1), m.group(2)
         wrap_end = chunk.find('</span>')

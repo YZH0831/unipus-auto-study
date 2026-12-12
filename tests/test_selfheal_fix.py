@@ -12,6 +12,7 @@
 import ast
 import re
 import sys
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -137,19 +138,33 @@ def t_behavior_consecutive_wakes_when_budget_0():
     assert not healed and woken and left == 0, "额度耗尽应 wake"
 
 
-print("[U校园 自愈修复 · 回归测试]")
-check("源码语法正确", t_syntax_ok)
-check("heal_budget 自愈额度已声明", t_heal_budget_declared)
-check("结构为空做 2 轮重登自愈", t_struct_retry_loop)
-check("连续失败先自愈再 wake", t_consecutive_fail_heal_before_wake)
-check("wake 仅在自愈失败分支", t_wake_only_after_heal_fails)
-check("行为：第 2 次自愈拿到结构", t_behavior_struct_heals_on_2nd)
-check("行为：第 1 次就恢复不多跑", t_behavior_struct_no_manual_on_1st)
-check("行为：连续失败自愈成功不 wake", t_behavior_consecutive_heals_then_continue)
-check("行为：自愈失败才 wake", t_behavior_consecutive_wakes_when_heal_fails)
-check("行为：额度耗尽 wake", t_behavior_consecutive_wakes_when_budget_0)
+def main():
+    global PASS, FAIL
+    PASS, FAIL = 0, 0
+    print("[U校园 自愈修复 · 回归测试]")
+    check("源码语法正确", t_syntax_ok)
+    check("heal_budget 自愈额度已声明", t_heal_budget_declared)
+    check("结构为空做 2 轮重登自愈", t_struct_retry_loop)
+    check("连续失败先自愈再 wake", t_consecutive_fail_heal_before_wake)
+    check("wake 仅在自愈失败分支", t_wake_only_after_heal_fails)
+    check("行为：第 2 次自愈拿到结构", t_behavior_struct_heals_on_2nd)
+    check("行为：第 1 次就恢复不多跑", t_behavior_struct_no_manual_on_1st)
+    check("行为：连续失败自愈成功不 wake", t_behavior_consecutive_heals_then_continue)
+    check("行为：自愈失败才 wake", t_behavior_consecutive_wakes_when_heal_fails)
+    check("行为：额度耗尽 wake", t_behavior_consecutive_wakes_when_budget_0)
 
-print("\n" + "=" * 60)
-print(f"结果：{PASS}/{PASS + FAIL} 通过" + (f"，{FAIL} 失败" if FAIL else "，全绿 ✓"))
-print("=" * 60)
-raise SystemExit(1 if FAIL else 0)
+    print("\n" + "=" * 60)
+    print(f"结果：{PASS}/{PASS + FAIL} 通过" + (f"，{FAIL} 失败" if FAIL else "，全绿 ✓"))
+    print("=" * 60)
+    return 1 if FAIL else 0
+
+
+class SelfHealRegression(unittest.TestCase):
+    __test__ = False  # pytest collects the individual t_* functions
+
+    def test_all_checks_passed(self):
+        self.assertEqual(main(), 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

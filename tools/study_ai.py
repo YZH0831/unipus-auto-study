@@ -33,20 +33,13 @@ import sys
 import time
 from pathlib import Path
 
-# 屏蔽 urllib3 的 InsecureRequestWarning（本地代理 127.0.0.1 的无关警告，
-# 数量极多会把真正的日志淹掉）
-try:
-    import urllib3 as _u3
-    _u3.disable_warnings(_u3.exceptions.InsecureRequestWarning)
-except Exception:  # noqa: BLE001
-    pass
-
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 # 页面提示语 / 失败策略 / 断点续跑缓存：外置，平台改版只改 data/page_rules.yaml
 from upc.page_rules import (is_pc_unsupported, is_roleplay_stuck,  # noqa: E402
                             load as load_page_rules)
+from upc.atomic import replace_bytes
 from upc.runstate import RunState  # noqa: E402
 
 COURSEWARE = ("https://ucontent.unipus.cn/_explorationpc_default/pc.html"
@@ -196,7 +189,9 @@ def main():
     from upc.logutil import setup_logging
     from upc.popups import PopupGuard
 
-    cfg = load_config(ROOT / "config.yaml", strict=False)
+    config_path = ROOT / "config.yaml"
+    # 历史免配置入口仍可使用内置默认值。已提供的配置需要通过运行校验。
+    cfg = load_config(config_path, strict=config_path.exists(), session_only=True)
     cfg.browser.headless = False
     log = setup_logging(cfg.log_dir, "INFO")
     humanizer = Humanizer(cfg, log)
@@ -206,25 +201,38 @@ def main():
     res = rules["resume"]
     state = RunState(ROOT / res["path"], ttl_days=res["ttl_days"],
                      enabled=res["enabled"], log=log)
-    if args.reset_progress:
-        state.clear()
+    query_only = args.plan or args.list or args.list_micro or args.leftover
+    if query_only:
+        if args.reset_progress or args.retry_pc or args.retry_manual or args.retry_burn_reset:
+            log.warning("只读查询忽略进度重置选项")
+    elif not state.enabled:
+        log.info("断点缓存已禁用，进度仅保留在本轮")
+    elif args.reset_progress:
+        if state.clear() is False:
+            return 1
         log.info("已清空本地断点续跑缓存，本轮重新判定所有叶子")
     else:
         if getattr(args, "retry_manual", False):
             _n = state.reset_manual()
+            if _n is False:
+                return 1
             log.info(f"[--retry-manual] 已解除 {_n} 个三振出局标记，本轮重新尝试")
         if getattr(args, "retry_burn_reset", False):
             _b = state.reset_retry_burns()
+            if _b is False:
+                return 1
             log.info(f"[--retry-burn-reset] 已清空 {_b} 个"
                      "「真播重做也点不亮」的节记录")
         if getattr(args, "retry_pc", False):
             _p = state.reset_pc_unsupported()
+            if _p is False:
+                return 1
             log.info(f"[--retry-pc] 已解除 {_p} 个「PC 端不支持」缓存，"
                      "本轮重新尝试（先试标记已看）")
         if state.burned_count:
             log.info(f"本地记录：{state.burned_count} 个节确认过"
                      "「真播重做点不亮」，本轮不再回退重做（省时长）")
-        # 历史失败现场（unknown_/incomplete_ dump）预置 2 振：
+        # 历史失败现场（incomplete_ dump）预置 2 振：
         # 这些叶子反复重做过仍不 pass，再失败 1 次即出局，不再无限重做
         state.seed_fails_from_dumps(ROOT / "output", log)
         if state.cached_unsupported_count:
@@ -237,19 +245,19 @@ def main():
     sess = json.loads(sess_file.read_text(encoding="utf-8"))
 
     session = BrowserSession(cfg, log)
-    page = session.page
-    # 口语题：必须在任何导航之前装好麦克风劫持，
-    # 平台录音 SDK 会在初始化时缓存 getUserMedia，运行时替换无效。
     try:
-        from upc.voice import install_init_patch
-        if install_init_patch(page):
-            log.debug("已预置麦克风劫持（用于口语题）")
-    except Exception as _exc:  # noqa: BLE001
-        log.debug(f"预置麦克风劫持失败: {str(_exc)[:60]}")
-    popup = PopupGuard(cfg, log, humanizer)
-    started = time.time()
+        page = session.page
+        # 口语题：必须在任何导航之前装好麦克风劫持，
+        # 平台录音 SDK 会在初始化时缓存 getUserMedia，运行时替换无效。
+        try:
+            from upc.voice import install_init_patch
+            if install_init_patch(page):
+                log.debug("已预置麦克风劫持（用于口语题）")
+        except Exception as _exc:  # noqa: BLE001
+            log.debug(f"预置麦克风劫持失败: {str(_exc)[:60]}")
+        popup = PopupGuard(cfg, log, humanizer)
+        started = time.time()
 
-    try:
         # ---------- 1. 注入会话 ----------
         to_add = [{"name": c["name"], "value": c["value"],
                    "domain": c.get("domain") or "",
@@ -586,6 +594,7 @@ def main():
             return 0
 
         aborted = False
+        unconfirmed = set()
         # 自愈额度：连续打不开叶片时先尝试自动重登，而不是立刻叫人。
         # 每遍最多自愈 2 次，避免登录态彻底失效时空转。
         heal_budget = {"left": 2}
@@ -616,9 +625,14 @@ def main():
                 last_of_micro[lf.get("micro_idx")] = i
 
             for i, lf in enumerate(content, 1):
+                if aborted:
+                    break
                 if time.time() >= deadline:
                     log.info("达到设定时长，停止")
                     break
+                if lf.get("id") in unconfirmed:
+                    report.append({**lf, "status": "unknown"})
+                    continue
                 if (passed_ids and str(lf.get("id")) in passed_ids
                         and str(lf.get("id")) not in low_ids):
                     log.debug(f"  跳过已完成且满分: {lf.get('name')}")
@@ -749,7 +763,11 @@ def main():
                 #   既可能误判成 incomplete，也可能在整轮第一个叶子就报
                 #   UnboundLocalError。
                 quiz_failed = False
-                if not pc_skip and not up_skip:
+                uncertain = bool(quiz_info and quiz_info.get("submission_status") == "unknown")
+                if uncertain:
+                    unconfirmed.add(lf.get("id"))
+                    unsupported_micros.add(midx)
+                elif not pc_skip and not up_skip:
                     # 未识别题型但"标记已看"成功 → 平台已给 pass，不再计失败/
                     # 三振（自评表 Got it/Review、词卡浏览页都属于这类）。
                     _seen_ok = bool(quiz_info and quiz_info.get("mark_seen")
@@ -774,7 +792,10 @@ def main():
                     _failed_now = quiz_failed
                     if _failed_now:
                         _strikes = state.count_fail(lf.get("id"), lf.get("name"))
-                        if _strikes >= 3:
+                        if _strikes is False:
+                            log.error("失败次数未能保存，安全停止")
+                            aborted = True
+                        elif _strikes >= 3:
                             manual_out = True
                             # 整节不可能变蓝了，回退真实播放重做纯属浪费
                             unsupported_micros.add(midx)
@@ -864,13 +885,13 @@ def main():
                         blue_delta, blue_total = PG.verify(page, before_blue,
                                                            wait_s=3.0)
                         micro_turned = bool(micro_now) and before_micro is False
-                        log.info(f"    回退后本节: "
-                                 f"{'蓝圈 ✓' if micro_now else '仍白圈'}")
-                        if not micro_now:
-                            state.burn_retry(_mkey, lf.get("micro"))
+                        outcome = "未知" if micro_now is None else ("蓝圈 ✓" if micro_now else "仍白圈")
+                        log.info(f"    回退后本节: {outcome}")
+                        if micro_now is False:
                             white_blocked.add(midx)
-                            log.info("    已记账：这一节以后不再回退真播重做"
-                                     "（想重试用 --retry-burn-reset）")
+                            if state.enabled and state.burn_retry(_mkey, lf.get("micro")) is not False:
+                                log.info("    已记账：这一节以后不再回退真播重做"
+                                         "（想重试用 --retry-burn-reset）")
 
                 done += 1
                 rec = {**lf, "status": "done", "played": played,
@@ -903,15 +924,22 @@ def main():
                     # 题目未完成：不计入成功，但保留未完成状态以便下一轮重试。
                     rec["status"] = "incomplete"
                     rec["quiz_failed"] = True
+                if uncertain:
+                    rec["status"] = "unknown"
                 report.append(rec)
                 # 增量落盘：中途 Ctrl+C / 崩溃也不会丢掉本轮已判定的结论
-                state.mark(lf.get("id"),
+                persisted = state.mark(
+                           lf.get("id"), "unknown" if uncertain else
                            "needs_manual" if manual_out else
                            ("unsupported_pc" if pc_skip else
                             ("needs_upload" if up_skip else
                              ("submitted_subjective" if _sub_accepted else
                               ("incomplete" if quiz_failed else "done")))),
                            lf.get("name"))
+                if persisted is False:
+                    rec["persistence_failed"] = True
+                    log.error("进度未保存，停止后续任务，避免重复操作")
+                    aborted = True
                 extra = ""
                 if quiz_info:
                     extra = f" 答题={quiz_info.get('answered', 0)}/{quiz_info.get('total', 0)}"
@@ -930,9 +958,10 @@ def main():
                         mark = f"○ 本节「{lf.get('micro')}」仍白圈"
                 elif blue_delta > 0:
                     mark = "● 蓝圈+1"
-                _verb = ("未完成" if rec["status"] == "incomplete"
-                         else ("已交卷" if rec["status"] == "submitted_subjective"
-                               else "完成"))
+                _verb = {"incomplete": "未完成", "submitted_subjective": "已交卷待评",
+                         "unknown": "结果未确认", "needs_upload": "待上传",
+                         "needs_manual": "需人工处理", "unsupported_pc": "此端不支持",
+                         "done": "完成"}.get(rec["status"], "状态未知")
                 log.info(f"  {_verb}（媒体={'有' if played else '无'}{extra}） {mark}")
 
             out = Path(cfg.output_dir) / "study_ai_report.json"
@@ -966,21 +995,28 @@ def main():
                         "unit": r.get("unit"),
                         "score": round(float(q["score"]) * 100, 1),
                     })
-            out.write_text(json.dumps({"elapsed_min": round((time.time() - started) / 60, 1),
-                                       "done": done, "blue_gained": gained,
-                                       "micros_turned": turned,
-                                       "unsupported_pc": pc_only,
-                                       "needs_manual": manual_out_list,
-                                       "incomplete": incomplete_list,
-                                       "cached_skips": cached_skips,
-                                       "manual_skips": manual_skips,
-                                       "upload_skips": upload_skips,
-                                       "submitted_subjective": submitted_list,
-                                       "submitted_subjective_skips":
-                                           submitted_skips,
-                                       "voice_scores": voice_scores,
-                                       "tasks": report},
-                                      ensure_ascii=False, indent=2), encoding="utf-8")
+            payload = {
+                "elapsed_min": round((time.time() - started) / 60, 1),
+                "done": done, "blue_gained": gained,
+                "unconfirmed_count": len(unconfirmed),
+                "aborted": aborted,
+                "micros_turned": turned,
+                "unsupported_pc": pc_only,
+                "needs_manual": manual_out_list,
+                "incomplete": incomplete_list,
+                "cached_skips": cached_skips,
+                "manual_skips": manual_skips,
+                "upload_skips": upload_skips,
+                "submitted_subjective": submitted_list,
+                "submitted_subjective_skips": submitted_skips,
+                "voice_scores": voice_scores,
+                "tasks": report,
+            }
+            try:
+                replace_bytes(out, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+            except OSError as exc:
+                log.error(f"运行报告保存失败 ({type(exc).__name__})")
+                return 1
             log.info("=" * 62)
             log.info(f"结束：处理 {done} 个任务点，用时 {(time.time() - started) / 60:.1f} 分钟")
             if args.verify:
@@ -1013,10 +1049,7 @@ def main():
         log.info("=" * 62)
         return 1 if aborted else 0
     finally:
-        try:
-            session.save_state()
-        except Exception:  # noqa: BLE001
-            pass
+        # BrowserSession.close 处理保存与释放，避免重复写登录态。
         session.close()
 
 
@@ -2333,7 +2366,9 @@ def _relogin_and_reinject(session, cfg, log):
         log.warning("  找不到 tools/api_run.py，无法自动重登")
         return False
     log.info("  调用 api_run.py 走接口登录…")
+    sp = Path(cfg.state_dir) / "api_session.json"
     try:
+        before = sp.stat().st_mtime_ns if sp.is_file() else None
         r = subprocess.run([_sys.executable, str(ap),
                             "--session-only", "--no-cache"],
                            cwd=str(ROOT), timeout=240,
@@ -2341,11 +2376,14 @@ def _relogin_and_reinject(session, cfg, log):
                            errors="replace")
         if r.returncode != 0:
             log.warning(f"  自动重登返回码 {r.returncode}")
+            return False
+        if not sp.is_file() or sp.stat().st_mtime_ns == before:
+            log.warning("  未检测到本轮会话更新")
+            return False
     except Exception as exc:  # noqa: BLE001
         log.warning(f"  自动重登失败: {str(exc)[:90]}")
         return False
 
-    sp = Path(cfg.state_dir) / "api_session.json"
     try:
         data = json.loads(sp.read_text(encoding="utf-8"))
         cookies = [{"name": c["name"], "value": c["value"],
@@ -2710,8 +2748,18 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
             if _scoops:
                 log.info(f"    下拉选词填空：发现 {len(_scoops)} 个空")
                 info["total"] = max(info.get("total", 0), len(_scoops))
-                _cli_s = _get_llm(cfg, log)
+                # ★ 题库优先：第一遍判分后已沉淀标准答案。配了 LLM 也不能
+                #   无视它去重复烧 API（还可能继续答错）。
+                _bank_s = _load_bank().get(str(lf.get("id"))) or {}
+                _sbench = _bank_s.get("blocks") or []
                 _answers = []
+                if len(_sbench) == len(_scoops):
+                    _cand = [str(b[0]).strip() if isinstance(b, list) and b
+                             else str(b).strip() for b in _sbench]
+                    if all(_cand):
+                        _answers = _cand
+                        log.info("    下拉填空题库命中(分组)")
+                _cli_s = _get_llm(cfg, log) if not _answers else None
                 if _cli_s is not None:
                     _prompt = _scoop.build_llm_prompt(
                         _scoops, page_text=_openq_page_text)
@@ -2720,13 +2768,6 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                         (_r or {}).get("answer", ""), _scoops)
                     log.info(f"    下拉填空大模型作答 "
                              f"{sum(1 for a in _answers if a)}/{len(_scoops)} 个空")
-                # 题库已有该题分组答案则优先用（提交判分后沉淀）
-                _bank_s = _load_bank().get(str(lf.get("id"))) or {}
-                _sbench = _bank_s.get("blocks") or []
-                if not _answers and len(_sbench) == len(_scoops):
-                    _answers = [str(b[0]).strip() if isinstance(b, list) and b else ""
-                                for b in _sbench]
-                    log.info("    下拉填空题库命中(分组)")
                 _ans_by_idx = {}
                 for _s, _ans in zip(_scoops, _answers):
                     if _ans:
@@ -2877,10 +2918,14 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                 # ★ 首选：该题的分组答案（多题页每题各自答案，不再张冠李戴）
                 block_letters = []
                 if _blocks_match:
-                    for _x in _bank_blocks[gi - 1]:
-                        _s = str(_x).strip().upper()
-                        if _s and _s[0].isalpha():
-                            block_letters.append(_s[0])
+                    _raw_blk = [str(_x).strip().upper()
+                                for _x in _bank_blocks[gi - 1]
+                                if str(_x).strip()]
+                    # ★ 必须是单个 A-H 字母才当选项下标；填空词
+                    #   "economy"/"true" 截首字母会乱点，整组丢弃。
+                    if _raw_blk and all(len(s) == 1 and "A" <= s <= "H"
+                                        for s in _raw_blk):
+                        block_letters = _raw_blk
                 if block_letters:
                     want = [ord(x) - 65 for x in block_letters]
                     want = [i for i in want if 0 <= i < len(texts)]
@@ -2955,31 +3000,32 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                                 log.info(f"      题{gi} 大模型作答 "
                                          f"{[chr(65 + i) for i in want]}")
                     if _ans is None:
-                        # 大模型不可用时才退回字面匹配
-                        want, scores = _decide(texts, trans, g.get("stem", ""))
-                        detail = " ".join(
-                            f"{chr(65 + i)}:{sc:.2f}" for i, sc in scores)
-                        log.info(f"      题{gi} 相似度 {detail}")
-                        log.info(f"      题{gi} 选择 "
-                                 f"{[chr(65 + i) for i in want] or '无'}")
+                        if not (trans or "").strip():
+                            # ★ 无转录时绝不把空串喂给相似度判定（会全选）：
+                            #   直接选第一个试探，第二遍用题库一次满分。
+                            want = [0]
+                            log.info(f"      题{gi} 无转录材料，先选第一个试探"
+                                     f"（仅为取得标准答案）")
+                        else:
+                            # 大模型不可用时才退回字面匹配
+                            want, scores = _decide(texts, trans, g.get("stem", ""))
+                            detail = " ".join(
+                                f"{chr(65 + i)}:{sc:.2f}" for i, sc in scores)
+                            log.info(f"      题{gi} 相似度 {detail}")
+                            log.info(f"      题{gi} 选择 "
+                                     f"{[chr(65 + i) for i in want] or '无'}")
                 else:
-                    # 没有音频转录（页面本身就没听力材料）时，若一个都没选，
-                    # 会导致「未答完不提交」→ 永远拿不到标准答案。
-                    # 这里选第一个作为试探，第二遍用题库一次满分。
-                    if cur:
-                        want = cur
-                    elif texts:
-                        want = [0]
-                        log.info(f"      题{gi} 无转录材料，先选第一个试探"
-                                 f"（仅为取得标准答案）")
-                    else:
-                        want = []
+                    # texts 为空（没有选项文本）：保留页面上已有选择即可，
+                    # 这里的旧 elif texts: 是死代码，已移除。
+                    want = list(cur)
                 n = _apply_choice(page, log, g, want)
                 if n:
                     log.info(f"      题{gi} 调整了 {n} 个选项")
                 page.wait_for_timeout(300)
                 if not want:
                     unanswered += 1
+                else:
+                    info["answered"] = info.get("answered", 0) + 1
             info["groups"] = len(groups)
             info["unanswered"] = unanswered
             info["used_transcript"] = bool(trans)
@@ -3166,7 +3212,9 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                 log.warning("    上传题：作品没传上去，本次先不提交")
                 return info
         except Exception as _ue:  # noqa: BLE001
-            log.debug(f"    上传题处理异常: {type(_ue).__name__}: {str(_ue)[:80]}")
+            log.warning(f"    上传结果未知，停止提交 ({type(_ue).__name__})")
+            info["submission_status"] = "unknown"
+            return info
 
         # ③ 提交 + 判分闭环
         from upc.decrypt import (parse_answers, first_answer_list,
@@ -3177,9 +3225,11 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
             box = {}
 
             def _on_sub(r):
-                if "/newExploration/submit" in (r.url or ""):
+                if box.get("attempt") and (r.url or "").split("?")[0].endswith("/newExploration/submit"):
                     try:
-                        box["j"] = r.json()
+                        receipt = r.json()
+                        if isinstance(receipt, dict):
+                            box["j"] = receipt
                     except Exception:  # noqa: BLE001
                         pass
 
@@ -3194,7 +3244,9 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                     btn = page.query_selector('[data-upc-submit="1"]')
                     if btn is not None:
                         btn.scroll_into_view_if_needed(timeout=4000)
+                        box["attempt"] = True
                         btn.click(timeout=6000)
+                        box["clicked"] = True
                         log.info(f"    点击「{hit}」✓")
                         page.wait_for_timeout(3000)
                         # ★ 先读弹窗原文：平台在这里会提示"还有题目未作答"
@@ -3223,15 +3275,20 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                             if any(any(k in _t for k in bad) for _t in mt):
                                 box["incomplete"] = True
                                 log.warning("    平台提示还有未完成项，判定为未完成")
-                        popup.sweep(page, rounds=1)
+                        if not box.get("incomplete"):
+                            popup.sweep(page, rounds=1)
             except Exception as exc:  # noqa: BLE001
                 log.warning(f"    提交点击失败: {str(exc)[:80]}")
             finally:
-                page.wait_for_timeout(1200)
                 try:
-                    page.remove_listener("response", _on_sub)
-                except Exception:  # noqa: BLE001
-                    pass
+                    page.wait_for_timeout(1200)
+                except Exception as exc:
+                    log.warning(f"    等待回执中断 ({type(exc).__name__})")
+                finally:
+                    try:
+                        page.remove_listener("response", _on_sub)
+                    except Exception as exc:
+                        log.warning(f"    回执监听器清理失败 ({type(exc).__name__})")
             if box.get("incomplete"):
                 info["incomplete"] = True
                 # 自动留存现场，便于事后分析没识别出来的题型
@@ -3271,9 +3328,23 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                 log.warning(f"    ⚠ 触发平台限频（{code}）：{str(msg)[:60]}")
                 log.warning("    平台要求冷却，本次跳过提交（避免账号风控）")
                 info["throttled"] = True
-            return hit, j.get("data") or {}
+            success = (box.get("clicked") and str(code) == "0"
+                       and not box.get("incomplete"))
+            if success:
+                info["submission_status"] = "confirmed"
+                return hit, j.get("data") or {}
+            if box.get("clicked") and hit in ("下一题", "继续") and not j and not box.get("incomplete"):
+                return hit, {}
+            if hit or info.get("uploaded") or j:
+                info["submission_status"] = (
+                    "rejected" if box.get("incomplete") or code is not None else "unknown")
+                log.warning("    提交未确认，停止本次操作")
+            return "", {}
 
         submitted, data = _submit_once()
+        if info.get("submission_status") in ("unknown", "rejected"):
+            info["submitted"] = ""
+            return info
         if info.get("throttled"):
             log.warning("    已限频，跳过本题后续重答")
             return info
@@ -3333,7 +3404,10 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                          f"第二遍按题库分组答案补满分")
 
         # 多页题：点到的其实是「下一题」，说明后面还有一页，继续答
-        if not data and submitted in ("下一题", "继续") and _depth < 6:
+        if not data and submitted in ("下一题", "继续") and not info.get("submission_status"):
+            if _depth >= 6:
+                info.update(submission_status="unknown", submitted="")
+                return info
             log.info(f"    多页题：进入第 {_depth + 2} 页继续作答")
             page.wait_for_timeout(2200)
             _clear_modals(page, log)
@@ -3354,11 +3428,9 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                 log.debug(f"    标记已看兜底失败: {str(exc)[:60]}")
         if not submitted:
             log.warning("    ⚠ 没找到提交按钮，本次作答未提交")
-        # ★ 作品/录音上传题：平台收卷后不会即时判分（scorePct 常为 0，
-        #   等老师评分）。只要确实点了提交、且没提示「还有题未作答」，
-        #   就按「已交卷」处理——否则第二遍重做会再判 0，三振成 needs_manual
-        #   （实测 8 项 Group discussion / Step 2 作品题全被误判）。
+        # 待评只认本轮实际点击后的成功回执。
         if (info.get("uploaded") and submitted
+                and info.get("submission_status") == "confirmed"
                 and submitted != "标记已看"
                 and not info.get("incomplete")
                 and not info.get("unrecognized")):
@@ -3369,7 +3441,8 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
         info["std_answers"] = std_letters
         return info
     except Exception as exc:  # noqa: BLE001
-        log.warning(f"    答题流程异常: {str(exc)[:90]}")
+        info["submission_status"] = "unknown"
+        log.warning(f"    答题流程异常: {type(exc).__name__}")
         return info or None
 
 
@@ -3553,6 +3626,7 @@ def _run_cli():
         try:
             return int(_e.code or 0)
         except (TypeError, ValueError):
+            print(_e.code, file=sys.stderr)
             return 1
     except BaseException as _exc:  # noqa: BLE001
         _wake_wb("刷课主程序未捕获异常", f"{type(_exc).__name__}: {_exc}", 1)

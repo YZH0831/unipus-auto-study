@@ -415,7 +415,7 @@ class Runner:
         if not tab_list:
             # 没有 Tab：整个叶子就是一个 Task
             self.log.info("  无 Tab（单页课件），按一个 Task 处理")
-            ok = self._process_task(page, leaf, None, None, 1.0)
+            ok = self._process_task(page, leaf, None, None)
             leaf.status = "done" if ok else "failed"
             return
 
@@ -599,17 +599,10 @@ class Runner:
     # ------------------------------------------------------------------
     def _try_save_tree(self):
         """定期把目录状态落盘，中断后可据此续跑。"""
-        try:
-            import json
-            from pathlib import Path
-            p = Path(self.cfg.state_dir) / "progress.json"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({
-                "course": self.report.course,
-                "items": [l.to_dict() for l in self.report.leaves],
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
+        from .runstate import RunState
+        from pathlib import Path
+        state = RunState(Path(self.cfg.state_dir) / "progress.json", log=self.log)
+        state.save_tree(self.report.course, [leaf.to_dict() for leaf in self.report.leaves])
 
     def _summary(self):
         self.report.save()

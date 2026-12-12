@@ -26,12 +26,7 @@ from pathlib import Path
 import requests
 from requests import Session
 
-# 关掉自签证书告警（平台部分子域证书链有问题）
-try:
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-except Exception:  # noqa: BLE001
-    pass
+from .atomic import replace_bytes
 
 HEADERS = {
     "Accept": "application/json, text/javascript, */*; q=0.01",
@@ -253,7 +248,8 @@ class UnipusAPI:
     # ============================================================ 会话缓存
     @property
     def _sess_file(self):
-        return Path(self.cfg.state_dir) / "api_session.json"
+        filename = getattr(self.cfg, "__dict__", {}).get("_session_name", "api_session.json")
+        return Path(self.cfg.state_dir) / filename
 
     def save_session(self):
         """把 openid / ticket / cookies 存下来，下次可直接复用，免去再登录。"""
@@ -273,13 +269,12 @@ class UnipusAPI:
                 ],
                 "saved_at": int(time.time()),
             }
-            self._sess_file.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            replace_bytes(self._sess_file, json.dumps(
+                data, ensure_ascii=False, indent=2).encode("utf-8"))
             self.log.info(f"API 会话已缓存（{len(data['cookies'])} 个 cookie）: {self._sess_file}")
             return True
         except Exception as exc:  # noqa: BLE001
-            self.log.debug(f"会话缓存失败: {str(exc)[:80]}")
+            self.log.warning(f"会话缓存失败 ({type(exc).__name__})")
             return False
 
     def load_session(self, verify=True):
