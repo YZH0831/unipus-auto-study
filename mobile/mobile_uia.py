@@ -17,11 +17,12 @@
 from __future__ import annotations
 
 import subprocess
-from subprocess import SubprocessError
 import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from device_cli import run_device_cli
 
 import adbenv
 
@@ -128,13 +129,7 @@ def cmd_tap(key: str, idx: int = 0) -> None:
 
 
 def main() -> int:
-    try:
-        return _run()
-    except KeyboardInterrupt:
-        return 130
-    except (OSError, SubprocessError, ValueError, IndexError) as exc:
-        print(f"设备任务失败 ({type(exc).__name__})")
-        return 1
+    return run_device_cli(_run)
 
 
 def _run() -> int:

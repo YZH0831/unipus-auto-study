@@ -5,6 +5,11 @@ on:
   push:
     branches: ['**']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      sha:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,6 +24,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ['3.10', '3.13']
+        include:
+          - os: ubuntu-latest
+            python: '3.12'
     env:
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -27,39 +35,43 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ inputs.sha || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Install test dependencies
-        run: python -m pip install -r requirements-dev.txt
-      - name: Offline pytest including strict known defects
-        run: python -m pytest -q --tb=short --junitxml="${{ runner.temp }}/offline.xml"
-      - name: List every unresolved defect in the job summary
+      - name: Install offline and quality tools
+        run: python -m pip install -r requirements-dev.txt -r requirements-quality.txt
+      - name: Check contracts, static analysis, privacy and distribution
+        run: python -B -X utf8 maintenance/quality.py --out "${{ runner.temp }}/quality"
+      - name: Report results including missing contracts
         if: always()
         shell: python
         run: |
-          import os
+          import json, os
           from pathlib import Path
-          import xml.etree.ElementTree as ET
-          report = Path(os.environ["RUNNER_TEMP"]) / "offline.xml"
-          cases = ET.parse(report).findall(".//testcase")
-          defects = []
-          skipped = 0
-          for case in cases:
-              node = case.find("skipped")
-              if node is None:
-                  continue
-              if node.get("type") == "pytest.xfail":
-                  defects.append((node.get("message"), case.get("name")))
-              else:
-                  skipped += 1
+          report = Path(os.environ["RUNNER_TEMP"]) / "quality" / "quality.json"
+          data = json.loads(report.read_text(encoding="utf-8"))
+          t = data.get("tests", {})
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-              print(f"## {len(cases)} collected · {len(defects)} known failures · {skipped} skipped", file=out)
-              for reason, name in sorted(defects):
-                  print(f"- {reason} — {name}", file=out)
+              print("## Offline checks", "PASS" if data["ok"] else "FAIL", file=out)
+              for key in ("cases", "passed", "failed", "errors", "sample_missing", "unexpected_skip", "xfail"):
+                  print(f"- {key} {t.get(key, 'unavailable')}", file=out)
+              for key in ("missing", "duplicates"):
+                  print(f"- {key} {len(t[key]) if key in t else 'unavailable'}", file=out)
+              print(f"- Distribution items {data['distribution_items']}", file=out)
+              for key, rc in data["checks"].items():
+                  if rc:
+                      print(f"- {key} failed ({rc})", file=out)
+              for name, counts in sorted(t.get("history", {}).items()):
+                  print(f"- {name} {counts['passed']}/{counts['total']}", file=out)
+              for name, (covered, total) in data.get("branches", {}).items():
+                  print(f"- `{name}` branches {covered}/{total}", file=out)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: offline-${{ matrix.os }}-py${{ matrix.python }}
-          path: ${{ runner.temp }}/offline.xml
+          path: |
+            ${{ runner.temp }}/quality/offline.xml
+            ${{ runner.temp }}/quality/quality.json
+            ${{ runner.temp }}/quality/coverage.json
           if-no-files-found: error

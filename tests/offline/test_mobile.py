@@ -1,6 +1,7 @@
 """Import device scripts with fake dependencies on Windows and Linux."""
 import importlib.util
 import sys
+from subprocess import TimeoutExpired
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,16 +24,21 @@ def mobile(sandbox, monkeypatch):
 
     def load(name):
         # mobile_uia creates shots/ at import time. Run an exact copy in tmp.
-        path = sandbox / (name + ".py")
-        path.write_bytes((SOURCE / path.name).read_bytes())
+        source = SOURCE / (name + ".py")
+        path = sandbox / ("fixture_" + source.name)
+        path.write_bytes(source.read_bytes())
         spec = importlib.util.spec_from_file_location(name, path)
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, module)
-        spec.loader.exec_module(module)
+        # Treat the copy as the module home but attribute executed lines to the
+        # original file. Coverage must not look for sources in other sandboxes.
+        code = compile(path.read_bytes(), str(source), "exec", dont_inherit=True)
+        exec(code, module.__dict__)
         module.time = SimpleNamespace(sleep=Mock(), time=lambda: 100)
         module.subprocess = SimpleNamespace(run=run)
         return module
 
+    load("device_cli")
     talk = load("talk")
     uia = load("mobile_uia")
     auto = load("auto_twai")
@@ -114,3 +120,40 @@ def test_standalone_mobile_failure_exit(mobile, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["talk.py", "fixture"])
     mobile.talk.send_seg = Mock(return_value=False)
     assert mobile.talk.main() != 0
+
+
+@pytest.mark.parametrize("entry", ["auto", "talk", "uia"])
+@pytest.mark.parametrize("cause,code", [
+    (None, 7),
+    (KeyboardInterrupt, 130),
+    (PermissionError, 1),
+    (TimeoutExpired, 1),
+    (IndexError, 1),
+    (ValueError, 1),
+    (RuntimeError, None),
+])
+def test_mobile_cli_exit_contract(mobile, monkeypatch, capsys, entry, cause, code):
+    module = getattr(mobile, entry)
+    action = Mock(return_value=7)
+    if cause:
+        action.side_effect = cause("fixture", 1) if cause is TimeoutExpired else cause("fixture")
+    monkeypatch.setattr(module, "_run", action)
+    if code is None:
+        with pytest.raises(RuntimeError, match="fixture"):
+            module.main()
+    else:
+        assert module.main() == code
+    action.assert_called_once_with()
+    output = capsys.readouterr().out
+    assert "fixture" not in output
+    assert output == (f"设备任务失败 ({cause.__name__})\n" if code == 1 else "")
+    mobile.run.assert_not_called()
+
+
+def test_mobile_diagnostic_closes_file_on_timeout(mobile, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["auto_twai.py", "--content", "fixture"])
+    mobile.auto.state = Mock(return_value="unknown")
+    mobile.talk.send_seg = Mock(return_value=True)
+    mobile.run.side_effect = TimeoutExpired("fixture", 1)
+    assert mobile.auto.main() == 1
+    assert mobile.run.call_args.kwargs["stdout"].closed

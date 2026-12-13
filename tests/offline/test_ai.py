@@ -225,3 +225,56 @@ def test_submission_result_is_explicit(mode, monkeypatch):
     result = _submission(monkeypatch, mode)
     assert not result["submitted"]
     assert result["submission_status"] == ("rejected" if mode == "rejected" else "unknown")
+
+
+@pytest.mark.parametrize("option,method", [
+    ("--reset-progress", "clear"),
+    ("--retry-burn-reset", "reset_retry_burns"),
+    ("--retry-manual", "reset_manual"),
+    ("--retry-pc", "reset_pc_unsupported"),
+])
+def test_reset_failure_prevents_session_start(flow, monkeypatch, option, method):
+    reset = Mock(return_value=False)
+    monkeypatch.setattr(RunState, method, reset)
+    assert flow.run(option) == 1
+    reset.assert_called_once()
+    flow.create.assert_not_called()
+    assert not flow.report.exists()
+
+
+@pytest.mark.parametrize("query", ["--plan", "--leftover", "--list", "--list-micro"])
+def test_read_only_never_calls_mutators(query):
+    args = ai._parse_args([query, "--reset-progress", "--retry-pc",
+                           "--retry-manual", "--retry-burn-reset"])
+    state = Mock(spec=RunState)
+    assert ai._prepare_progress(args, state, Mock(), 7)
+    assert not state.mock_calls
+
+
+def test_zero_items_reset_is_successful(flow, monkeypatch):
+    reset = Mock(return_value=0)
+    monkeypatch.setattr(RunState, "reset_manual", reset)
+    assert flow.run("--retry-manual") == 0
+    reset.assert_called_once()
+    flow.session.close.assert_called_once()
+
+
+def test_voice_summary_without_name_keeps_null_in_json(flow):
+    del flow.leaves[1:]
+    flow.leaves[0]["name"] = None
+    flow.quiz.return_value = {"voice": True, "score": 0}
+    assert flow.run() == 0
+    report = json.loads(flow.report.read_text(encoding="utf8"))
+    assert report["voice_scores"] == [{"name": None, "unit": "U", "score": 0.0}]
+    flow.session.close.assert_called_once()
+
+
+@pytest.mark.parametrize("units,selected", [
+    ("3-1，10", ["0", "1"]), ("1", ["0"]), ("01", []),
+    ("[nit]", ["2"]), ("unIt 10", ["1"]), ("999", []),
+])
+def test_unit_selection_keeps_ai_title_rules(flow, units, selected):
+    for leaf, name in zip(flow.leaves, ("Unit 1", "Unit 10", "U[nit] 3")):
+        leaf["unit"] = name
+    assert flow.run("--unit", units) == (0 if selected else 1)
+    assert [c.args[6]["id"] for c in flow.quiz.call_args_list] == selected

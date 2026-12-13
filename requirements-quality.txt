@@ -1,0 +1,4 @@
+# Optional development tools. Never installed by the application.
+ruff==0.12.12
+mypy==1.17.1
+coverage==7.10.7

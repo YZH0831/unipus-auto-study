@@ -22,7 +22,7 @@ from . import selectors as S
 from . import speaking as SP
 from . import tabs as T
 from . import video as V
-from .dwell import TimeBudget, dwell, has_media, read_remaining_minutes
+from .dwell import TimeBudget, dwell, has_media
 from .humanize import Humanizer
 from .popups import PopupGuard
 from .report import Report

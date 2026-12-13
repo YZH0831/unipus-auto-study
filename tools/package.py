@@ -8,7 +8,6 @@ import argparse
 import fnmatch
 import os
 import tempfile
-import sys
 import zipfile
 from pathlib import Path
 
@@ -72,8 +71,8 @@ def main():
     # 虚拟空占位不读取用户目录，也无需在源目录创建文件。
     files.extend((None, f"{name}/.gitkeep") for name in ("data", "state", "logs", "output"))
     files.sort(key=lambda item: item[1])
-    required = {"main.py", "requirements.txt", "upc/__init__.py", "upc/atomic.py", "mobile/auto_twai.py",
-                "mobile/talk.py", "mobile/mobile_uia.py", "mobile/adbenv.py", "ui/index.html",
+    required = {"main.py", "requirements.txt", "upc/__init__.py", "upc/atomic.py", "upc/study_results.py", "mobile/auto_twai.py",
+                "mobile/talk.py", "mobile/mobile_uia.py", "mobile/adbenv.py", "mobile/device_cli.py", "ui/index.html",
                 "config.example.yaml", "data/page_rules.yaml", "tools/ui_server.py",
                 "setup.bat", "start.bat", "run.bat", "VERSION"}
     missing = required.difference(rel for _, rel in files)

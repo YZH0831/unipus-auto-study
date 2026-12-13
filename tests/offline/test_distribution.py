@@ -6,6 +6,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from maintenance.quality import distribution, verify_archive
 from offline.contracts import require
 from tools import check_secrets, package, ui_server
 from upc import logutil, page_rules
@@ -49,6 +50,7 @@ def staging(sandbox, monkeypatch):
 def _build(root):
     assert package.main() == 0
     archive, = (root / "dist").glob("*.zip")
+    verify_archive(archive, root, distribution())
     with ZipFile(archive) as obj:
         assert obj.testzip() is None
         names = obj.namelist()
@@ -63,6 +65,7 @@ def test_release_contents_and_privacy(staging):
     for name in ("main.py", "upc/__init__.py", "upc/config.py", "tools/ui_server.py",
                  "ui/index.html", "config.example.yaml", "mobile/auto_twai.py",
                  "mobile/talk.py", "mobile/mobile_uia.py", "mobile/adbenv.py",
+                 "mobile/device_cli.py", "upc/study_results.py",
                  "setup.bat", "start.bat", "run.bat", "requirements.txt", "VERSION"):
         assert contents[name] == (staging / name).read_bytes()
     assert not set(contents).intersection(PRIVATE)

@@ -10,10 +10,11 @@
 from __future__ import annotations
 
 import subprocess
-from subprocess import SubprocessError
 import sys
 import time
 from pathlib import Path
+
+from device_cli import run_device_cli
 
 import talk  # 复用 talk.py 的发送/状态机
 
@@ -57,13 +58,7 @@ def state() -> str:
 
 
 def main() -> int:
-    try:
-        return _run()
-    except KeyboardInterrupt:
-        return 130
-    except (OSError, SubprocessError, ValueError, IndexError) as exc:
-        print(f"设备任务失败 ({type(exc).__name__})")
-        return 1
+    return run_device_cli(_run)
 
 
 def _run() -> int:

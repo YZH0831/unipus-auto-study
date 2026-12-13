@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from upc.study_results import build_report, score_message
+
 SRC = (ROOT / "tools" / "study_ai.py").read_text(encoding="utf-8")
 PASS, FAIL = 0, 0
 
@@ -37,36 +39,18 @@ def t_syntax():
 
 
 def t_voice_score_log_branch():
-    seg = SRC[SRC.find("_pct = f\"{score * 100:.0f}\""):]
-    seg = seg[:seg.find("else:")]
-    assert "口语题评分" in seg, "口语题分数未用专用日志文案"
-    assert "SOE" in seg, "口语日志未标明 SOE 评测来源"
+    message = score_message(True, 0.956, [], 0)
+    assert "口语题评分" in message and "SOE" in message
+    assert "标准答案" not in message
 
 
 def t_objective_still_old_format():
-    assert "判分：scorePct={score} 标准答案" in SRC, "客观题判分日志格式丢失"
+    assert score_message(False, 0.5, ["A"], 2) == "    判分：scorePct=0.5 标准答案=['A'] 分组=2 组"
 
 
 def t_voice_score_report_field():
-    assert '"voice_scores": voice_scores' in SRC, "报告未写入 voice_scores 字段"
-    seg = SRC[SRC.find("voice_scores = []"):SRC.find("out.write_text")]
-    assert 'q.get("voice")' in seg, "汇总未筛选口语题"
-    assert 'q.get("score")' in seg, "汇总未读取分数"
-    assert "* 100" in seg, "分数未按百分制转换"
-
-
-# 行为模拟：把报告汇总逻辑用可控数据跑一遍
-def _simulate(report):
-    voice_scores = []
-    for r in report:
-        q = r.get("quiz") or {}
-        if q.get("voice") and isinstance(q.get("score"), (int, float)):
-            voice_scores.append({
-                "name": r.get("name"),
-                "unit": r.get("unit"),
-                "score": round(float(q["score"]) * 100, 1),
-            })
-    return voice_scores
+    report = build_report([], elapsed_seconds=0, done=0, unconfirmed_count=0, aborted=False)
+    assert report["voice_scores"] == []
 
 
 def t_behavior_extracts_only_voice():
@@ -77,21 +61,17 @@ def t_behavior_extracts_only_voice():
         {"name": "口语D", "unit": "Unit2", "quiz": {"voice": True}},
         {"name": "无quiz", "quiz": None},
     ]
-    got = _simulate(report)
+    got = build_report(report, elapsed_seconds=1, done=5, unconfirmed_count=0,
+                       aborted=False)["voice_scores"]
     assert len(got) == 2, f"应只提取 2 题口语分，实际 {got}"
     assert got[0]["score"] == 95.6, f"首个分数换算错误: {got[0]}"
     assert got[1]["score"] == 0.0, f"0 分应保留而非丢弃: {got[1]}"
 
 
 def t_behavior_log_format():
-    def fmt(voice, score):
-        if voice:
-            pct = f"{score * 100:.0f}" if isinstance(score, (int, float)) else "?"
-            return f"★ 口语题评分：{pct} 分"
-        return f"判分：scorePct={score}"
-    assert fmt(True, 0.956) == "★ 口语题评分：96 分"
-    assert fmt(True, None) == "★ 口语题评分：? 分"
-    assert fmt(False, 0.5) == "判分：scorePct=0.5"
+    assert "★ 口语题评分：96 分" in score_message(True, 0.956, [], 0)
+    assert "★ 口语题评分：? 分" in score_message(True, None, [], 0)
+    assert "判分：scorePct=0.5" in score_message(False, 0.5, [], 0)
 
 
 def main():

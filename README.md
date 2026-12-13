@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-v1.2.0-orange)
+![Version](https://img.shields.io/badge/version-v1.2.1-orange)
 
 > 用 **真实浏览器**（Playwright 驱动本机 Edge）完成 U校园（Unipus）课程的
 > **学习时长、视频/音频、单元测试、口语录音**，带 **AI 版两遍满分答题**
@@ -14,7 +14,7 @@
 > 时长 WebSocket 通道均默认强制 TLS 校验证书（WebSocket 仅显式设置
 > `UNIPUS_WS_INSECURE=1` 时可降级，会打印风险警告），账号密码用 DPAPI 加密存本机。
 
-当前版本 **v1.2.0**（2026-12-12）｜平台 Windows 10/11｜许可 MIT
+当前版本 **v1.2.1**（2026-12-13）｜平台 Windows 10/11｜许可 MIT
 GitHub 仓库：https://github.com/YZH0831/unipus-auto-study
 
 > **EN** · Automate Unipus (U校园) courses with a real browser (Playwright + Edge):
@@ -25,8 +25,9 @@ GitHub 仓库：https://github.com/YZH0831/unipus-auto-study
 
 ## 更新说明
 
-当前 **v1.2.0**（2026-12-12）为拟发布版本；发布后可从 [Releases](https://github.com/YZH0831/unipus-auto-study/releases) 下载 `unipus-auto-study-v1.2.0.zip` 解压覆盖升级（`config.yaml` 等本地配置不会被覆盖）。
+当前版本 **v1.2.1**（2026-12-13），已发布到 GitHub。
 
+- **v1.2.1**：把单项任务判定与报告汇总抽成 `upc/study_results.py`，并拆开参数解析、进度准备与日志渲染；统一移动端三个入口的退出码与异常处理（失败即停、不再误报成功），修复任务名为空时日志切片报错；新增 `maintenance/` 维护规范与 `quality.py` 统一离线检查（297 个测试标识、13 组历史缺陷、114 个分发项），发布前门禁改为「resolve → 离线回归 → 归档校验」。运行依赖不变。
 - **v1.2.0**：新增离线测试隔离体系与 CI 工作流；修复状态、配置、资源、控制面板、移动端及分发类共 13 组缺陷，累计 42 项新增回归检查。
 - **v1.1.9**：PC 端不支持的 `ai-spoken` 标记为已看，不再反复重试；按页面校验 `courseId` 避免串题；新增运行状态记录防重复回放。
 - **v1.1.8**：新增 `mobile/` 真机自动化，专治 PC 端做不了的 Talk with AI 1~4（电脑发声、手机麦克风收音）。
@@ -178,17 +179,34 @@ unipus-auto-study/
 │   ├── speaking.py         口语录音
 │   ├── humanize.py         拟人化
 │   ├── popups.py           弹窗处理
+│   ├── study_results.py    单项判定与整遍报告汇总（v1.2.1 拆出）
+│   ├── atomic.py           状态文件原子写入
+│   ├── runstate.py         断点续跑缓存（加锁 + 原子替换）
 │   ├── report.py           报告
 │   └── runner.py           总编排
 ├── tools/
+│   ├── study_ai.py         AI 两遍刷课主流程
+│   ├── ui_server.py        本地控制面板服务
 │   ├── doctor.py           环境自检
 │   ├── probe.py            ★ DOM 探针
 │   ├── set_key_gui.py      密钥图形界面
 │   ├── check_secrets.py    提交前密钥扫描
-│   └── package.py          打包
+│   ├── package.py          打包
+│   └── wb_helper.py        异常兜底唤起
+├── mobile/                 真机自动化（ADB，PC 不支持的口语任务）
+│   ├── auto_twai.py        Talk with AI 对话流程
+│   ├── talk.py             发送 / 状态机 / 录音
+│   ├── mobile_uia.py       UI 层级读取与点击
+│   └── device_cli.py       统一退出码与异常处理
 ├── tests/
-│   ├── test_offline.py     18 项离线单测（不联网不开浏览器）
+│   ├── offline/            离线回归套件（禁网络/子进程/仓库写入）
+│   ├── test_*.py           历史缺陷回归与流程测试
 │   └── smoke_browser.py    浏览器连通性冒烟测试
+├── maintenance/
+│   ├── quality.py          ★ 统一质量检查（契约/静态/隐私/分发）
+│   ├── contracts.tsv       测试标识清单（297 项）
+│   └── distribution.txt    分发白名单（114 项）
+├── .github/workflows/      offline-tests.yml / release.yml
 ├── setup.bat / start.bat / run.bat
 └── data/ state/ logs/ output/
 ```
@@ -199,6 +217,14 @@ unipus-auto-study/
 .venv\Scripts\python.exe tests\test_offline.py     :: 离线单测
 .venv\Scripts\python.exe tests\smoke_browser.py    :: 浏览器冒烟
 .venv\Scripts\python.exe tools\doctor.py           :: 环境自检
+```
+
+发布前的统一门禁（契约清单、静态分析、隐私扫描、分发白名单、离线回归一次跑完，
+结果写入 `quality.json`；详见 [OFFLINE_TESTS.md](OFFLINE_TESTS.md)）：
+
+```bat
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt -r requirements-quality.txt
+.venv\Scripts\python.exe -B -X utf8 maintenance\quality.py
 ```
 
 ## 九、收尾流程（差几个叶子没做完时）

@@ -28,19 +28,23 @@
 """
 import argparse
 import json
+import logging
+import re
 import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 # 页面提示语 / 失败策略 / 断点续跑缓存：外置，平台改版只改 data/page_rules.yaml
-from upc.page_rules import (is_pc_unsupported, is_roleplay_stuck,  # noqa: E402
+from upc.page_rules import (is_pc_unsupported,  # noqa: E402
                             load as load_page_rules)
 from upc.atomic import replace_bytes
 from upc.runstate import RunState  # noqa: E402
+from upc.study_results import PassReport, assess_quiz, build_report, score_message
 
 COURSEWARE = ("https://ucontent.unipus.cn/_explorationpc_default/pc.html"
               "?cid={cid}&appid=116#/{inst}/courseware/{path}")
@@ -113,7 +117,66 @@ def build_leaves(struct):
     return out, micros
 
 
-def main():
+def _log_report(
+    log: logging.Logger, payload: PassReport, out: Path, *, verify: bool, elapsed_seconds: float
+) -> None:
+    """只展示已写入的报告。耗时仍按文件保存结束时计算。"""
+    submitted_list = payload["submitted_subjective"]
+    submitted_skips = payload["submitted_subjective_skips"]
+    manual_out_list = payload["needs_manual"]
+    manual_skips = payload["manual_skips"]
+    voice_scores = payload["voice_scores"]
+    log.info("=" * 62)
+    log.info(f"结束：处理 {payload['done']} 个任务点，用时 {elapsed_seconds / 60:.1f} 分钟")
+    if verify:
+        log.info(f"蓝圈新增 {payload['blue_gained']} 个；本节变蓝: {payload['micros_turned'] or '无'}")
+    if payload['unsupported_pc']:
+        log.info(f"PC 端不支持、需在 App 端完成：{len(payload['unsupported_pc'])} 项（已跳过，未浪费时长）")
+    if payload['incomplete']:
+        log.info(f"题目未完成、计入未完成：{len(payload['incomplete'])} 项（下轮会重试）")
+    if payload['upload_skips']:
+        log.info(f"需手动上传作品：{payload['upload_skips']} 项（已跳过）")
+    if submitted_list or submitted_skips:
+        log.info(f"主观题已交卷（平台等老师评分，无需再跑）：本轮交卷 "
+                 f"{len(submitted_list)} 项 / 缓存跳过 {submitted_skips} 项")
+        if submitted_list:
+            log.info("  交卷项：" + "、".join(
+                str(x)[:20] for x in submitted_list[:10]) +
+                ("…" if len(submitted_list) > 10 else ""))
+    if manual_out_list or manual_skips:
+        log.info(f"三振出局（反复失败、需手动完成）：本轮出局 "
+                 f"{len(manual_out_list)} 项 / 缓存跳过 {manual_skips} 项"
+                 "（后续不再重做；--retry-manual 可重试）")
+    if voice_scores:
+        _vs = "、".join(f"{(v.get('name') or '')[:14]}={v['score']:.0f}分"
+                       for v in voice_scores[:12])
+        _avg = sum(v["score"] for v in voice_scores) / len(voice_scores)
+        log.info(f"口语题 SOE 评分：{len(voice_scores)} 题 / 平均 {_avg:.0f} 分 → {_vs}")
+    if payload['cached_skips']:
+        log.info(f"断点续跑缓存直接跳过：{payload['cached_skips']} 项（连页面都没打开）")
+    log.info(f"报告：{out}")
+
+
+def _unit_patterns(spec: str) -> list[re.Pattern[str]]:
+    """AI 入口按标题匹配单元。保留倒序区间、中文逗号及文本关键词。"""
+    tokens: list[str] = []
+    for raw in spec.replace("，", ",").split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        ends = part.split("-", 1)
+        if len(ends) == 2 and all(x.strip().isdigit() for x in ends):
+            low, high = sorted(int(x) for x in ends)
+            tokens.extend(str(i) for i in range(low, high + 1))
+        else:
+            tokens.append(part)
+    return [
+        re.compile(rf"^\s*Unit\s*{token}\b" if token.isdigit() else re.escape(token), re.I)
+        for token in tokens
+    ]
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("--minutes", type=float, default=60)
     ap.add_argument("--redo", action="store_true",
@@ -179,7 +242,58 @@ def main():
     ap.add_argument("--retry-pc", action="store_true",
                     help="解除全部「PC 端不支持」缓存，让 ai-spoken 等项重新尝试"
                          "（新版会先试「标记已看」，成功即算完成）")
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def _prepare_progress(
+    args: argparse.Namespace, state: RunState, log: logging.Logger, ttl_days: float
+) -> bool:
+    """只读查询优先于重置。显式重置失败时阻止后续会话初始化。"""
+    query_only = args.plan or args.list or args.list_micro or args.leftover
+    if query_only:
+        if args.reset_progress or args.retry_pc or args.retry_manual or args.retry_burn_reset:
+            log.warning("只读查询忽略进度重置选项")
+        return True
+    if not state.enabled:
+        log.info("断点缓存已禁用，进度仅保留在本轮")
+        return True
+    if args.reset_progress:
+        if state.clear() is False:
+            return False
+        log.info("已清空本地断点续跑缓存，本轮重新判定所有叶子")
+        return True
+
+    if args.retry_manual:
+        count = state.reset_manual()
+        if count is False:
+            return False
+        log.info(f"[--retry-manual] 已解除 {count} 个三振出局标记，本轮重新尝试")
+    if args.retry_burn_reset:
+        count = state.reset_retry_burns()
+        if count is False:
+            return False
+        log.info(f"[--retry-burn-reset] 已清空 {count} 个"
+                 "「真播重做也点不亮」的节记录")
+    if args.retry_pc:
+        count = state.reset_pc_unsupported()
+        if count is False:
+            return False
+        log.info(f"[--retry-pc] 已解除 {count} 个「PC 端不支持」缓存，"
+                 "本轮重新尝试（先试标记已看）")
+    if state.burned_count:
+        log.info(f"本地记录：{state.burned_count} 个节确认过"
+                 "「真播重做点不亮」，本轮不再回退重做（省时长）")
+    # 历史失败现场（incomplete_ dump）预置 2 振：
+    # 这些叶子反复重做过仍不 pass，再失败 1 次即出局，不再无限重做
+    state.seed_fails_from_dumps(ROOT / "output", log)
+    if state.cached_unsupported_count:
+        log.info(f"本地断点续跑缓存：{state.cached_unsupported_count} 个 "
+                 f"PC 端不支持项（{ttl_days:g} 天内直接跳过）")
+    return True
+
+
+def main() -> int:
+    args = _parse_args()
 
     from upc import video as V
     from upc import progress as PG
@@ -198,46 +312,11 @@ def main():
 
     rules = load_page_rules()
     nav = rules["navigation"]
-    res = rules["resume"]
-    state = RunState(ROOT / res["path"], ttl_days=res["ttl_days"],
-                     enabled=res["enabled"], log=log)
-    query_only = args.plan or args.list or args.list_micro or args.leftover
-    if query_only:
-        if args.reset_progress or args.retry_pc or args.retry_manual or args.retry_burn_reset:
-            log.warning("只读查询忽略进度重置选项")
-    elif not state.enabled:
-        log.info("断点缓存已禁用，进度仅保留在本轮")
-    elif args.reset_progress:
-        if state.clear() is False:
-            return 1
-        log.info("已清空本地断点续跑缓存，本轮重新判定所有叶子")
-    else:
-        if getattr(args, "retry_manual", False):
-            _n = state.reset_manual()
-            if _n is False:
-                return 1
-            log.info(f"[--retry-manual] 已解除 {_n} 个三振出局标记，本轮重新尝试")
-        if getattr(args, "retry_burn_reset", False):
-            _b = state.reset_retry_burns()
-            if _b is False:
-                return 1
-            log.info(f"[--retry-burn-reset] 已清空 {_b} 个"
-                     "「真播重做也点不亮」的节记录")
-        if getattr(args, "retry_pc", False):
-            _p = state.reset_pc_unsupported()
-            if _p is False:
-                return 1
-            log.info(f"[--retry-pc] 已解除 {_p} 个「PC 端不支持」缓存，"
-                     "本轮重新尝试（先试标记已看）")
-        if state.burned_count:
-            log.info(f"本地记录：{state.burned_count} 个节确认过"
-                     "「真播重做点不亮」，本轮不再回退重做（省时长）")
-        # 历史失败现场（incomplete_ dump）预置 2 振：
-        # 这些叶子反复重做过仍不 pass，再失败 1 次即出局，不再无限重做
-        state.seed_fails_from_dumps(ROOT / "output", log)
-        if state.cached_unsupported_count:
-            log.info(f"本地断点续跑缓存：{state.cached_unsupported_count} 个 "
-                     f"PC 端不支持项（{res['ttl_days']:g} 天内直接跳过）")
+    resume = rules["resume"]
+    state = RunState(ROOT / resume["path"], ttl_days=resume["ttl_days"],
+                     enabled=resume["enabled"], log=log)
+    if not _prepare_progress(args, state, log, resume["ttl_days"]):
+        return 1
 
     sess_file = Path(cfg.state_dir) / "api_session.json"
     if not sess_file.exists():
@@ -379,24 +458,7 @@ def main():
 
         # 按 Unit 过滤（比记 micro 序号直观得多）
         if getattr(args, "unit", ""):
-            import re as _re_u
-            _want = [x.strip() for x in
-                     str(args.unit).replace("，", ",").split(",") if x.strip()]
-            _nums = []
-            for _w in _want:
-                # 支持 "1-3" 这种范围写法
-                if "-" in _w and all(p.strip().isdigit()
-                                     for p in _w.split("-", 1)):
-                    _a, _b = (int(p) for p in _w.split("-", 1))
-                    _nums.extend(range(min(_a, _b), max(_a, _b) + 1))
-                else:
-                    _nums.append(_w)
-            _pats = []
-            for _w in _nums:
-                if isinstance(_w, int) or str(_w).isdigit():
-                    _pats.append(_re_u.compile(rf"^\s*Unit\s*{_w}\b", _re_u.I))
-                else:
-                    _pats.append(_re_u.compile(_re_u.escape(str(_w)), _re_u.I))
+            _pats = _unit_patterns(str(args.unit))
             _before = len(content)
             content = [x for x in content
                        if any(p.search(str(x.get("unit") or "")) for p in _pats)]
@@ -437,12 +499,12 @@ def main():
 
         if args.list:
             for i, l in enumerate(content, 1):
-                log.info(f"  [{i:>2}] {l['unit'][:22]:<24} | {l['name'][:26]:<28} | "
+                log.info(f"  [{i:>2}] {l['unit'][:22]:<24} | {(l.get('name') or '')[:26]:<28} | "
                          f"{l.get('tab_type') or l.get('base')}")
             return 0
 
         # ---------- 4. 逐个刷 ----------
-        passed_ids = set()
+        passed_ids: set[str] = set()
         if not args.redo:
             try:
                 passed_ids = _load_pass_map(page, log) or set()
@@ -499,7 +561,7 @@ def main():
                     _cat = "todo"
                 _rows.append((_i, _lf, _cat))
 
-            _cnt = {}
+            _cnt: dict[str, int] = {}
             for _r in _rows:
                 _cnt[_r[2]] = _cnt.get(_r[2], 0) + 1
             _label = {"done": "已完成", "todo": "待做（程序能做）",
@@ -513,7 +575,9 @@ def main():
                     log.info(f"  {_label[_k]:<18} {_cnt[_k]:>3} 个")
             log.info("=" * 62)
 
-            _groups = {}
+            _groups: dict[
+                tuple[int, str | None, str | None, str], list[tuple[int, dict[str, Any]]]
+            ] = {}
             for _i, _lf, _cat in _rows:
                 if _cat == "done":
                     continue
@@ -594,7 +658,8 @@ def main():
             return 0
 
         aborted = False
-        unconfirmed = set()
+        # 跨遍共享未确认项；报告和本遍计数在每遍开始时重新建立。
+        unconfirmed: set[str | None] = set()
         # 自愈额度：连续打不开叶片时先尝试自动重登，而不是立刻叫人。
         # 每遍最多自愈 2 次，避免登录态彻底失效时空转。
         heal_budget = {"left": 2}
@@ -669,7 +734,7 @@ def main():
                     continue
 
                 url = COURSEWARE.format(cid=cid, inst=inst, path=lf["path"])
-                log.info(f"[{i}/{len(content)}] {lf['unit'][:20]} / {lf['name'][:26]} "
+                log.info(f"[{i}/{len(content)}] {lf['unit'][:20]} / {(lf.get('name') or '')[:26]} "
                          f"({lf.get('tab_type') or lf.get('base')})")
                 if not _open_leaf(page, url, log,
                                   retries=nav["goto_retries"],
@@ -751,68 +816,31 @@ def main():
                                              humanizer, lf, args.choice_mode,
                                              post_discussion=bool(
                                                  args.quiz_discussion))
-                pc_skip = bool(quiz_info and quiz_info.get("unsupported_pc"))
-                up_skip = bool(quiz_info and quiz_info.get("needs_upload"))
-                # ★ 三振出局：同一叶子反复失败说明题型程序做不了
-                #   （识别不了/平台拦未作答/题库答案也救不回的 0 分），
-                #   每次失败计一振（历史现场 dump 已预置 2 振），
-                #   满 3 振标记 needs_manual，后续轮次连页面都不再打开。
+                quiz_outcome = assess_quiz(
+                    quiz_info, pass_index=_pass, bank_answered=str(lf.get("id")) in bank_answered
+                )
                 manual_out = False
-                # ★ 每个叶子单独初始化：PC 跳过 / 上传跳过时不会进下面的
-                #   if 分支，若不初始化会用到「上一个叶子」的 quiz_failed，
-                #   既可能误判成 incomplete，也可能在整轮第一个叶子就报
-                #   UnboundLocalError。
-                quiz_failed = False
-                uncertain = bool(quiz_info and quiz_info.get("submission_status") == "unknown")
-                if uncertain:
+                if quiz_outcome.unknown:
                     unconfirmed.add(lf.get("id"))
+                elif quiz_outcome.failed:
+                    _strikes = state.count_fail(lf.get("id"), lf.get("name"))
+                    if _strikes is False:
+                        log.error("失败次数未能保存，安全停止")
+                        aborted = True
+                    elif _strikes >= 3:
+                        manual_out = True
+                        state.mark(lf.get("id"), "needs_manual",
+                                   lf.get("name"))
+                        log.warning(f"    三振出局：累计失败 {_strikes} 次，"
+                                    "已标记为需手动完成，"
+                                    "后续轮次不再重做（--retry-manual 可重试）")
+                    else:
+                        log.info(f"    未完成（{_strikes}/3 振，"
+                                 "满 3 次自动跳过不再重做）")
+                if (quiz_outcome.unknown or quiz_outcome.unsupported_pc
+                        or quiz_outcome.needs_upload or manual_out):
                     unsupported_micros.add(midx)
-                elif not pc_skip and not up_skip:
-                    # 未识别题型但"标记已看"成功 → 平台已给 pass，不再计失败/
-                    # 三振（自评表 Got it/Review、词卡浏览页都属于这类）。
-                    _seen_ok = bool(quiz_info and quiz_info.get("mark_seen")
-                                    and (quiz_info.get("unrecognized")
-                                         or quiz_info.get("submitted") == "标记已看"))
-                    quiz_failed = bool(
-                        quiz_info and not _seen_ok and (
-                            quiz_info.get("unrecognized")   # 题型识别不了（人物匹配等）
-                            or quiz_info.get("incomplete")  # 平台拦「还有未作答」
-                            or quiz_info.get("unanswered")  # 存在未作答题块
-                            # 有答题信息但没提交成功（提交按钮为空、标记已看失败等）
-                            or (quiz_info.get("submitted") == ""
-                                and not pc_skip and not up_skip)
-                            # 题库已有标准答案仍 0 分 / 第二遍仍全错：
-                            # 重做也救不回来（如全答全错的人物匹配页）
-                            # ★ 作品/录音题已交卷（subjective_accepted）除外：
-                            #   这类题平台不即时判分，scorePct=0 是常态，不是失败。
-                            or (quiz_info.get("score") == 0
-                                and not quiz_info.get("subjective_accepted")
-                                and (_pass >= 1
-                                     or str(lf.get("id")) in bank_answered))))
-                    _failed_now = quiz_failed
-                    if _failed_now:
-                        _strikes = state.count_fail(lf.get("id"), lf.get("name"))
-                        if _strikes is False:
-                            log.error("失败次数未能保存，安全停止")
-                            aborted = True
-                        elif _strikes >= 3:
-                            manual_out = True
-                            # 整节不可能变蓝了，回退真实播放重做纯属浪费
-                            unsupported_micros.add(midx)
-                            state.mark(lf.get("id"), "needs_manual",
-                                       lf.get("name"))
-                            log.warning(f"    三振出局：累计失败 {_strikes} 次，"
-                                        "已标记为需手动完成，"
-                                        "后续轮次不再重做（--retry-manual 可重试）")
-                        else:
-                            log.info(f"    未完成（{_strikes}/3 振，"
-                                     "满 3 次自动跳过不再重做）")
-                if pc_skip or up_skip or manual_out:
-                    # 三类都一样：本节有程序永远做不完的项，圈不可能变蓝，
-                    # 必须记入"不可完成"集合，否则收尾的自适应回退会把
-                    # 整节真实播放重做一遍——纯浪费（实测白耗 6 分钟）。
-                    unsupported_micros.add(midx)
-                if pc_skip:
+                if quiz_outcome.unsupported_pc:
                     log.info("  PC 端不支持，跳过停留计时（该项需在 App 端完成）")
                 elif manual_out:
                     log.info("  三振出局项，跳过停留计时（停留已无意义）")
@@ -901,41 +929,10 @@ def main():
                        "retried_real": retried}
                 if quiz_info:
                     rec["quiz"] = quiz_info
-                if pc_skip:
-                    rec["status"] = "unsupported_pc"
-                    rec["unsupported_pc"] = True
-                    if quiz_info and quiz_info.get("skip_reason"):
-                        rec["skip_reason"] = quiz_info["skip_reason"]
-                if up_skip:
-                    rec["status"] = "needs_upload"
-                    rec["needs_upload"] = True
-                # ★ 作品/录音题：平台已收卷但 scorePct=0（等老师评分）。
-                #   记成「已交卷待评」，不参与三振、不在第二遍重做。
-                _sub_accepted = bool(quiz_info
-                                     and quiz_info.get("subjective_accepted")
-                                     and not quiz_failed)
-                if _sub_accepted:
-                    rec["status"] = "submitted_subjective"
-                    rec["submitted_subjective"] = True
-                if manual_out:
-                    rec["status"] = "needs_manual"
-                    rec["needs_manual"] = True
-                elif quiz_failed and not (pc_skip or up_skip):
-                    # 题目未完成：不计入成功，但保留未完成状态以便下一轮重试。
-                    rec["status"] = "incomplete"
-                    rec["quiz_failed"] = True
-                if uncertain:
-                    rec["status"] = "unknown"
+                fields, cache_status = quiz_outcome.result(manual=manual_out)
+                rec.update(fields)
                 report.append(rec)
-                # 增量落盘：中途 Ctrl+C / 崩溃也不会丢掉本轮已判定的结论
-                persisted = state.mark(
-                           lf.get("id"), "unknown" if uncertain else
-                           "needs_manual" if manual_out else
-                           ("unsupported_pc" if pc_skip else
-                            ("needs_upload" if up_skip else
-                             ("submitted_subjective" if _sub_accepted else
-                              ("incomplete" if quiz_failed else "done")))),
-                           lf.get("name"))
+                persisted = state.mark(lf.get("id"), cache_status, lf.get("name"))
                 if persisted is False:
                     rec["persistence_failed"] = True
                     log.error("进度未保存，停止后续任务，避免重复操作")
@@ -965,87 +962,16 @@ def main():
                 log.info(f"  {_verb}（媒体={'有' if played else '无'}{extra}） {mark}")
 
             out = Path(cfg.output_dir) / "study_ai_report.json"
-            gained = sum(r.get("blue_delta", 0) for r in report)
-            turned = [r.get("micro") for r in report if r.get("micro_turned")]
-            pc_only = [r.get("name") for r in report
-                       if r.get("status") == "unsupported_pc"]
-            manual_out_list = [r.get("name") for r in report
-                               if r.get("status") == "needs_manual"]
-            incomplete_list = [r.get("name") for r in report
-                               if r.get("status") == "incomplete"]
-            cached_skips = sum(1 for r in report
-                              if r.get("status") == "skipped_cached_unsupported")
-            manual_skips = sum(1 for r in report
-                               if r.get("status") == "skipped_needs_manual")
-            upload_skips = sum(1 for r in report
-                               if r.get("status") in
-                               ("needs_upload", "skipped_needs_upload"))
-            submitted_list = [r.get("name") for r in report
-                              if r.get("status") == "submitted_subjective"]
-            submitted_skips = sum(1 for r in report if r.get("status") ==
-                                  "skipped_submitted_subjective")
-            # ★ 口语题成绩汇总：口语分来自 SOE 评测（info["voice"]=True），
-            #   和客观题的题库标准答案分开统计，跑完一轮能一眼看清口语真实分数。
-            voice_scores = []
-            for r in report:
-                q = r.get("quiz") or {}
-                if q.get("voice") and isinstance(q.get("score"), (int, float)):
-                    voice_scores.append({
-                        "name": r.get("name"),
-                        "unit": r.get("unit"),
-                        "score": round(float(q["score"]) * 100, 1),
-                    })
-            payload = {
-                "elapsed_min": round((time.time() - started) / 60, 1),
-                "done": done, "blue_gained": gained,
-                "unconfirmed_count": len(unconfirmed),
-                "aborted": aborted,
-                "micros_turned": turned,
-                "unsupported_pc": pc_only,
-                "needs_manual": manual_out_list,
-                "incomplete": incomplete_list,
-                "cached_skips": cached_skips,
-                "manual_skips": manual_skips,
-                "upload_skips": upload_skips,
-                "submitted_subjective": submitted_list,
-                "submitted_subjective_skips": submitted_skips,
-                "voice_scores": voice_scores,
-                "tasks": report,
-            }
+            payload = build_report(
+                report, elapsed_seconds=time.time() - started, done=done,
+                unconfirmed_count=len(unconfirmed), aborted=aborted,
+            )
             try:
                 replace_bytes(out, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
             except OSError as exc:
                 log.error(f"运行报告保存失败 ({type(exc).__name__})")
                 return 1
-            log.info("=" * 62)
-            log.info(f"结束：处理 {done} 个任务点，用时 {(time.time() - started) / 60:.1f} 分钟")
-            if args.verify:
-                log.info(f"蓝圈新增 {gained} 个；本节变蓝: {turned or '无'}")
-            if pc_only:
-                log.info(f"PC 端不支持、需在 App 端完成：{len(pc_only)} 项（已跳过，未浪费时长）")
-            if incomplete_list:
-                log.info(f"题目未完成、计入未完成：{len(incomplete_list)} 项（下轮会重试）")
-            if upload_skips:
-                log.info(f"需手动上传作品：{upload_skips} 项（已跳过）")
-            if submitted_list or submitted_skips:
-                log.info(f"主观题已交卷（平台等老师评分，无需再跑）：本轮交卷 "
-                         f"{len(submitted_list)} 项 / 缓存跳过 {submitted_skips} 项")
-                if submitted_list:
-                    log.info("  交卷项：" + "、".join(
-                        str(x)[:20] for x in submitted_list[:10]) +
-                        ("…" if len(submitted_list) > 10 else ""))
-            if manual_out_list or manual_skips:
-                log.info(f"三振出局（反复失败、需手动完成）：本轮出局 "
-                         f"{len(manual_out_list)} 项 / 缓存跳过 {manual_skips} 项"
-                         "（后续不再重做；--retry-manual 可重试）")
-            if voice_scores:
-                _vs = "、".join(f"{v['name'][:14]}={v['score']:.0f}分"
-                               for v in voice_scores[:12])
-                _avg = sum(v["score"] for v in voice_scores) / len(voice_scores)
-                log.info(f"口语题 SOE 评分：{len(voice_scores)} 题 / 平均 {_avg:.0f} 分 → {_vs}")
-            if cached_skips:
-                log.info(f"断点续跑缓存直接跳过：{cached_skips} 项（连页面都没打开）")
-            log.info(f"报告：{out}")
+            _log_report(log, payload, out, verify=args.verify, elapsed_seconds=time.time() - started)
         log.info("=" * 62)
         return 1 if aborted else 0
     finally:
@@ -3357,16 +3283,7 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
             score = ((data.get("record_grade") or {}).get("scorePct"))
             std_letters = first_answer_list(parse_answers(_analysis, _daykey))
             std_blocks = parse_answer_blocks(_analysis, _daykey)
-            # ★ 口语题分数单独标注：口语分来自 SOE 语音评测，和客观题的
-            #   「首遍试探分 / 题库标准答案」不是一回事。以前混在同一行
-            #   「判分 scorePct=...」里，容易把口语 0.85 误当成选择题未满分。
-            if info.get("voice"):
-                _pct = f"{score * 100:.0f}" if isinstance(score, (int, float)) else "?"
-                log.info(f"    ★ 口语题评分：{_pct} 分"
-                         f"（SOE 语音评测，含准确度/流利度/完整度）")
-            else:
-                log.info(f"    判分：scorePct={score} 标准答案={std_letters} "
-                         f"分组={len(std_blocks)} 组")
+            log.info(score_message(bool(info.get("voice")), score, std_letters, len(std_blocks)))
 
         # 提交后页面进入 review 模式、控件锁定，无法当场改答案；
         # 选择题重进后连 .option 都不渲染。统一交给第二遍（--passes）

@@ -9,19 +9,57 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布或重建的标签（如 v1.2.0）"
+        description: "要发布或重建的标签（如 v1.2.1）"
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  resolve:
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Require a version tag
+        run: |
+          [[ "$TAG" == v* ]]
+          git check-ref-format "refs/tags/$TAG"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - id: resolve
+        name: Bind version and tag to the commit under test
+        run: |
+          test "$TAG" = "v$(tr -d '\r\n' < VERSION)"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  offline:
+    needs: resolve
+    uses: ./.github/workflows/offline-tests.yml
+    with:
+      sha: ${{ needs.resolve.outputs.sha }}
+
+  release:
+    needs: [resolve, offline]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      TESTED_SHA: ${{ needs.resolve.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Reject a moved tag
+        run: test "$(git rev-parse HEAD)" = "$TESTED_SHA"
 
       - uses: actions/setup-python@v5
         with:
@@ -41,10 +79,11 @@ jobs:
       - name: Verify package is runnable
         run: |
           set -e
-          rm -rf /tmp/pkg && mkdir -p /tmp/pkg
-          unzip -q dist/*.zip -d /tmp/pkg
-          cd /tmp/pkg/unipus-auto-study/
-          python -c "from upc.version import __version__; print('version', __version__); assert __version__"
+          python -B maintenance/quality.py --archive dist/*.zip
+          pkg="$(mktemp -d)"
+          unzip -q dist/*.zip -d "$pkg"
+          cd "$pkg/unipus-auto-study/"
+          python -c "from upc.version import __version__; print('version', __version__); import os, sys; sys.exit('v' + __version__ != os.environ['TAG'])"
           test -f main.py
           test -f mobile/auto_twai.py
           test -f ui/index.html
@@ -56,7 +95,6 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -e
           NOTES=".github/release-notes/${TAG}.md"

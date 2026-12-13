@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from upc import scoop  # noqa: E402
 from upc.runstate import RunState  # noqa: E402
+from upc.study_results import assess_quiz
 from tools import study_ai  # noqa: E402
 
 PASS, FAIL = 0, 0
@@ -184,10 +185,11 @@ def t_subjective_accepted_source():
     assert 'info.get("uploaded")' in seg, "只有真的上传成功才算"
     assert 'submitted != "标记已看"' in seg, "标记已看不等于交卷"
     assert 'not info.get("incomplete")' in seg, "平台拦未作答不能算交卷"
-    assert 'and not quiz_info.get("subjective_accepted")' in SRC, \
-        "scorePct=0 的三振判定必须排除已交卷作品题"
-    assert '"submitted_subjective" if _sub_accepted' in SRC, \
-        "状态落盘要记 submitted_subjective"
+    result = assess_quiz({"subjective_accepted": True, "score": 0},
+                         pass_index=1, bank_answered=True)
+    assert not result.failed
+    fields, cached = result.result(manual=False)
+    assert fields["status"] == cached == "submitted_subjective"
 
 
 def t_quiz_failed_initialized(flow):
@@ -205,10 +207,9 @@ def t_quiz_failed_initialized(flow):
 
 
 def _standalone_quiz_failed_initialized():
-    i = SRC.find("quiz_failed = False")
-    j = SRC.find("if not pc_skip and not up_skip:")
-    assert 0 < i < j, \
-        "每个叶子都要先初始化 quiz_failed，否则 PC/上传跳过时会用到上一个叶子的值"
+    samples = [{"incomplete": True}, {"unsupported_pc": True}, {"needs_upload": True}]
+    assert [assess_quiz(q, pass_index=0, bank_answered=False).failed
+            for q in samples] == [True, False, False]
 
 
 def t_subjective_skip_and_report(flow):

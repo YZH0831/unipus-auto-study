@@ -12,7 +12,6 @@
     python main.py --version
 """
 import argparse
-import re
 
 
 def parse_args():

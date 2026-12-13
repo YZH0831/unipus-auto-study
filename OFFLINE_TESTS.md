@@ -1,6 +1,23 @@
 # U校园助手离线回归测试
 
-## 运行
+## 完整质量检查
+
+在无私人数据的独立源码副本中使用仓库外的 Python 3.10+ 虚拟环境。准备环境需要软件包来源。检查本身在本机离线执行，不启动真实服务。完整检查命令如下。
+
+```text
+python -m pip install -r requirements-dev.txt -r requirements-quality.txt
+python -B -X utf8 maintenance/quality.py
+```
+
+默认结果目录由程序在系统临时区创建并打印。可用 `--out ../quality-run-01` 指定仓库外尚不存在的目录。不要用优化模式。任一检查失败、证据不完整或测试未达到契约均返回非零。工具链中断时可能没有最终报告，不能使用旧结果代替。
+
+- `quality.json` 记录每步退出码、执行统计、历史分组和关键模块分支。`offline.xml` 可定位失败。`coverage.json` 记录语句与分支明细。报告保存在源码树外，不分发个人文件。上传前复核日志和测试输出。
+- `maintenance/contracts.tsv` 每行以制表符分隔编号和 JUnit 的 `classname::name`。短横线代表普通回归。清单是最低要求，允许新增测试，拒绝漏收和重复。仅接受确实缺少脱敏样本的原有一项跳过，拒绝其他跳过和预期失败。修订清单与测试需一起审查。
+- `maintenance/distribution.txt` 是按相对路径排序的完整分发清单。核对只读列表和临时合成归档。每个成员需与来源字节一致，四个占位文件必须为空。新增运行文件时复核白名单、测试准备和清单。发布构建后执行 `python -B maintenance/quality.py --archive <ZIP文件>` 再验证实际归档。
+- 分支覆盖率按 `upc`、`tools`、`mobile` 三个目录统计。分子是走过的分支，分母是可测分支。比较同一解释器、工具版本和源码范围。结合行为断言复核下降原因，不按固定百分比判定。移动脚本执行与源码相同的临时副本，保留独立文件目录，覆盖率记在源码下。
+- 维护者同步更新 AGENTS.md 的风险清单和复核记录。原始断言、漏收检查、敏感值扫描和分发检查有单独的负例，调整工具后须重跑。开发依赖不加入应用运行依赖。
+
+## 运行单独的测试
 
 在独立开发副本和虚拟环境中安装开发依赖。安装可能下载软件包，执行测试无需网络。无需安装浏览器、连接设备或填写账号。
 
@@ -24,7 +41,7 @@ pytest -q
 - PASS 表示断言已执行且符合预期。SKIP 表示缺少明确标注的样本。历史现场样本仅从 `tests/fixtures/scoop_sanitized.json` 读取，缺失时跳过。不要复制私人页面数据。合成样本与现场样本分别计数。
 - XFAIL 表示已复现的原有问题，未计入通过。标记仅允许 `ContractViolation`。其他异常、配置错误及标记用例意外通过都会阻止正常验收。诊断模式 `--runxfail` 将这些问题按普通失败展示。
 - 修复时先选中目标用例并运行 `--runxfail`。确认修复后删除对应的 known 标记，保留正确行为断言。不要对新失败批量添加标记。保留正常对照以及同一问题的其他未修复分支。
-- CI 在 Windows、Ubuntu 上分别使用 Python 3.10 和 3.13。默认汇总会逐条列出未修复的问题，并保留 JUnit XML。解析 XML 时区分 pytest.xfail 和 pytest.skip。CI 任务成功仍可能含已归档的问题。
+- 离线 CI 覆盖 Windows、Ubuntu 的 Python 3.10 和 3.13，另加 Ubuntu 3.12。每个环境均运行完整质量检查，上传三份报告。发布工作流复用相同矩阵，按指定标签解析出的 SHA 测试，重新检出标签后核对 SHA，再构建并核对实际归档。未通过时不会进入发布步骤。
 
 ## 隔离范围
 
@@ -56,3 +73,16 @@ pytest -q
 | F11 | 相邻的六个合成控件都能被独立识别 | upc/scoop.py |
 | F12 | 初始化失败也需释放已创建的驱动 | upc/browser.py |
 | F13 | 刷新进程失败不能用旧会话确认恢复 | tools/study_ai.py |
+
+## 单独运行静态检查
+
+在独立开发环境中安装 `python -m pip install -r requirements-quality.txt`。以下命令从仓库根目录运行，无需账号、配置文件或设备。测试与运行环境均无需安装这组工具。
+
+```text
+ruff check .
+ruff check --extend-select F401,F841 main.py upc/runner.py tools/study_ai.py tools/package.py upc/study_results.py mobile tests/offline/test_study_results.py tests/offline/test_ai.py tests/offline/test_distribution.py tests/offline/test_mobile.py tests/test_voice_score_report.py tests/test_manual_fixes.py maintenance tests/offline/test_quality.py
+mypy
+mypy --strict upc/study_results.py mobile/device_cli.py
+```
+
+默认 Ruff 规则见 `ruff.toml`，覆盖未定义名称、可变默认值、循环变量捕获等问题。未使用导入和局部变量先检查上述文件，逐步扩大范围。`mypy.ini` 先检查七个模块，跳过导入依赖的内部实现，严格模式仅检查两个新模块。通过这些检查仍需运行离线回归。
