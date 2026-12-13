@@ -71,9 +71,10 @@ class Runner:
         except KeyboardInterrupt:
             self.log.warning("\n用户中断（Ctrl+C），正在保存报告…")
             try:
+                self.report.add_note("用户取消运行（Ctrl+C）")
                 self.report.save()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning(f"中断报告保存失败 ({type(exc).__name__})")
             return 130
         finally:
             try:
@@ -300,8 +301,9 @@ class Runner:
         print("\n输入要学习的单元序号（如 1 3 5 / 1-3 / all），回车=全部：")
         try:
             spec = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            spec = ""
+        except EOFError:
+            # 保留输入流结束时的默认选择。Ctrl+C 交给 run() 统一取消和清理。
+            return leaves
         if not spec or spec.lower() == "all":
             return leaves
 

@@ -34,3 +34,4 @@ python -B -X utf8 maintenance/quality.py
 - 获得版本授权后核对 VERSION、upc/version.py、CHANGELOG.md 和发布说明。推送 v* 标签或手动指定标签会触发发布。发布前确认标签指向已审查提交，回归通过后复核归档。现有同名发布会被删除重建，需事先确认并保留恢复材料。旧标签缺少新检查工具时会被阻断。
 - 风险复核清单包括 `_handle_quiz` 的长分支、任务打开失败仍可能返回 0、全局缓存、固定设备坐标和等待、历史网页样本缺失。改动相关路径时更新风险、复现方式和验证范围。跨仓库只复用经本项目验证的经验。
 - AI 任务未完成时，计数和三振状态要在同一次替换中保存。停留后补写可能覆盖其他写入者的更新。用 `python -B -X utf8 -m pytest -q tests/offline/test_failure_progress.py` 复核中断、并发和写入故障。该测试只验证合成任务的本地进度，不证明平台结果。
+- Runner 交互勾选时，Ctrl+C 应在调度前取消并返回 130。回车、all 和 EOF 沿用原有全选行为。用 `python -B -X utf8 -m pytest -q tests/offline/test_runner_pick.py` 复核两个入口、进度文件、报告与会话释放。测试在输入处注入中断，不模拟操作系统按键传递。

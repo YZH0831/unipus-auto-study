@@ -312,3 +312,16 @@ F02	tests.offline.test_state::test_tree_save_preserves_ai_progress
 -	tests.offline.test_failure_progress::test_invalid_count_preserves_snapshot[fraction]
 -	tests.offline.test_failure_progress::test_invalid_count_preserves_snapshot[text]
 -	tests.offline.test_failure_progress::test_manual_cache_and_explicit_retry
+-	tests.offline.test_runner_pick::test_ctrl_c_cancels_before_execution[cli]
+-	tests.offline.test_runner_pick::test_ctrl_c_cancels_before_execution[config]
+-	tests.offline.test_runner_pick::test_ctrl_c_survives_report_error
+-	tests.offline.test_runner_pick::test_interrupt_during_execution_preserves_partial_progress
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[enter]
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[all]
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[single]
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[range]
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[list]
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[default]
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[out-of-range]
+-	tests.offline.test_runner_pick::test_pick_preserves_existing_choices[eof]
+-	tests.offline.test_runner_pick::test_noninteractive_does_not_prompt
