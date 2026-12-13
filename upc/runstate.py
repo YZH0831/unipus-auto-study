@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from functools import wraps
+from dataclasses import dataclass
+from functools import partial, wraps
 import json
 import os
 import re
@@ -39,12 +40,20 @@ def _locked(path):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def _update(method):
+@dataclass(frozen=True)
+class FailureUpdate:
+    """本次更新的结果。禁用续跑时仅代表本轮内存状态。"""
+
+    count: int
+    manual: bool
+
+
+def _update(method, *, in_memory=False):
     @wraps(method)
     def update(self, *args, **kwargs):
         if not self.enabled:
             # 停用磁盘缓存仍要保留本轮的失败上限。
-            return method(self, *args, **kwargs) if method.__name__ == "count_fail" else 0
+            return method(self, *args, **kwargs) if in_memory else 0
         previous = self.data
         try:
             with _locked(self.path):
@@ -195,25 +204,43 @@ class RunState:
         self.data["updated_at"] = time.time()
         self._save()
 
-    @_update
     def count_fail(self, leaf_id, name: str = "") -> int:
-        """记一次「未完成」失败，返回累计失败次数（三振出局的核心计数）。
+        """兼容原有单纯计数接口，达到阈值也只记 incomplete。"""
+        result = self._record_failure(leaf_id, name, classify=False)
+        return False if result is False else result.count
+
+    def record_quiz_failure(self, leaf_id, name: str = "") -> FailureUpdate | None:
+        """合并计次和人工处理判定。更新失败时返回 None，调用方不能补写。"""
+        result = self._record_failure(leaf_id, name, classify=True)
+        return None if result is False else result
+
+    @partial(_update, in_memory=True)
+    def _record_failure(self, leaf_id, name, *, classify: bool) -> FailureUpdate:
+        """锁内使用最新计数，一次替换同时发布计数和最终状态。
 
         满分 3 振：历史失败现场（dump）预置 2 振 + 运行中每次失败 +1，
-        累计 ≥ 3 由主循环判 needs_manual，跳过不再无限重做。
+        累计 ≥ 3 时 AI 入口记 needs_manual，跳过不再无限重做。
         """
         key = str(leaf_id)
-        rec = self.data["leaves"].get(key) if isinstance(
-            self.data["leaves"].get(key), dict) else {}
-        rec = dict(rec)
-        rec["status"] = "incomplete"
+        old = self.data["leaves"].get(key)
+        rec = dict(old) if isinstance(old, dict) else {}
+        prior = rec.get("fails", 0)
+        if isinstance(prior, str) and prior.strip().isdecimal():
+            prior = int(prior)
+        if type(prior) is not int or prior < 0:
+            raise ValueError("invalid failure count")
+        count = prior + 1
+        manual = classify and count >= 3
+        rec["status"] = "needs_manual" if manual else "incomplete"
         rec["ts"] = time.time()
-        rec["name"] = str(name or rec.get("name") or "")[:60]
-        rec["fails"] = int(rec.get("fails") or 0) + 1
+        if not classify and not name:
+            name = rec.get("name")
+        rec["name"] = str(name or "")[:60]
+        rec["fails"] = count
         self.data["leaves"][key] = rec
         self.data["updated_at"] = time.time()
         self._save()
-        return int(rec["fails"])
+        return FailureUpdate(count, manual)
 
     @_update
     def seed_fails_from_dumps(self, dump_dir, log=None) -> int:

@@ -43,7 +43,7 @@ sys.path.insert(0, str(ROOT))
 from upc.page_rules import (is_pc_unsupported,  # noqa: E402
                             load as load_page_rules)
 from upc.atomic import replace_bytes
-from upc.runstate import RunState  # noqa: E402
+from upc.runstate import FailureUpdate, RunState  # noqa: E402
 from upc.study_results import PassReport, assess_quiz, build_report, score_message
 
 COURSEWARE = ("https://ucontent.unipus.cn/_explorationpc_default/pc.html"
@@ -133,7 +133,8 @@ def _log_report(
     if payload['unsupported_pc']:
         log.info(f"PC 端不支持、需在 App 端完成：{len(payload['unsupported_pc'])} 项（已跳过，未浪费时长）")
     if payload['incomplete']:
-        log.info(f"题目未完成、计入未完成：{len(payload['incomplete'])} 项（下轮会重试）")
+        retry = "" if payload["aborted"] else "（下轮会重试）"
+        log.info(f"题目未完成、计入未完成：{len(payload['incomplete'])} 项{retry}")
     if payload['upload_skips']:
         log.info(f"需手动上传作品：{payload['upload_skips']} 项（已跳过）")
     if submitted_list or submitted_skips:
@@ -146,7 +147,7 @@ def _log_report(
     if manual_out_list or manual_skips:
         log.info(f"三振出局（反复失败、需手动完成）：本轮出局 "
                  f"{len(manual_out_list)} 项 / 缓存跳过 {manual_skips} 项"
-                 "（后续不再重做；--retry-manual 可重试）")
+                 "（启用续跑缓存时可用 --retry-manual 重试）")
     if voice_scores:
         _vs = "、".join(f"{(v.get('name') or '')[:14]}={v['score']:.0f}分"
                        for v in voice_scores[:12])
@@ -290,6 +291,20 @@ def _prepare_progress(
         log.info(f"本地断点续跑缓存：{state.cached_unsupported_count} 个 "
                  f"PC 端不支持项（{ttl_days:g} 天内直接跳过）")
     return True
+
+
+def _record_quiz_failure(
+    state: RunState, leaf: dict[str, Any], log: logging.Logger
+) -> FailureUpdate | None:
+    """只展示本次实际记下的计数，不能根据旧快照推测三振。"""
+    update = state.record_quiz_failure(leaf.get("id"), leaf.get("name") or "")
+    if update is None:
+        log.error("失败次数未能保存，停止后续任务")
+    elif update.manual:
+        log.warning(f"    三振出局：累计失败 {update.count} 次，需手动完成")
+    else:
+        log.info(f"    未完成（{update.count}/3 振，满 3 次需手动完成）")
+    return update
 
 
 def main() -> int:
@@ -665,7 +680,7 @@ def main() -> int:
         heal_budget = {"left": 2}
         for _pass in range(max(1, args.passes)):
             if aborted:
-                log.info("上一遍因连续打开失败中止，不再跑后续遍")
+                log.info("上一遍已中止，不再跑后续遍")
                 break
             if _pass and time.time() >= started + args.minutes * 60:
                 log.info("达到设定时长，停止后续轮次")
@@ -819,24 +834,13 @@ def main() -> int:
                 quiz_outcome = assess_quiz(
                     quiz_info, pass_index=_pass, bank_answered=str(lf.get("id")) in bank_answered
                 )
-                manual_out = False
+                failure = None
                 if quiz_outcome.unknown:
                     unconfirmed.add(lf.get("id"))
                 elif quiz_outcome.failed:
-                    _strikes = state.count_fail(lf.get("id"), lf.get("name"))
-                    if _strikes is False:
-                        log.error("失败次数未能保存，安全停止")
-                        aborted = True
-                    elif _strikes >= 3:
-                        manual_out = True
-                        state.mark(lf.get("id"), "needs_manual",
-                                   lf.get("name"))
-                        log.warning(f"    三振出局：累计失败 {_strikes} 次，"
-                                    "已标记为需手动完成，"
-                                    "后续轮次不再重做（--retry-manual 可重试）")
-                    else:
-                        log.info(f"    未完成（{_strikes}/3 振，"
-                                 "满 3 次自动跳过不再重做）")
+                    failure = _record_quiz_failure(state, lf, log)
+                manual_out = failure is not None and failure.manual
+                save_failed = quiz_outcome.failed and failure is None
                 if (quiz_outcome.unknown or quiz_outcome.unsupported_pc
                         or quiz_outcome.needs_upload or manual_out):
                     unsupported_micros.add(midx)
@@ -866,7 +870,7 @@ def main() -> int:
                 #   平台压根不把它算进节完成度，怎么重做都不会蓝。
                 _mkey = lf.get("micro_id") or f"{lf.get('unit')}|{lf.get('micro')}"
                 retried = False
-                if (args.mode == "adaptive" and args.verify and fast
+                if (not save_failed and args.mode == "adaptive" and args.verify and fast
                         and is_last and micro_now is False
                         and midx not in unsupported_micros):
                     _mlast = content[max(0, (last_of_micro.get(midx) or 1) - 1)]
@@ -932,10 +936,13 @@ def main() -> int:
                 fields, cache_status = quiz_outcome.result(manual=manual_out)
                 rec.update(fields)
                 report.append(rec)
-                persisted = state.mark(lf.get("id"), cache_status, lf.get("name"))
-                if persisted is False:
+                # 失败项在停留前已尝试过原子更新。补写会覆盖期间其他写入者的新状态。
+                if not quiz_outcome.failed:
+                    save_failed = state.mark(lf.get("id"), cache_status, lf.get("name")) is False
+                    if save_failed:
+                        log.error("进度未保存，停止后续任务，避免重复操作")
+                if save_failed:
                     rec["persistence_failed"] = True
-                    log.error("进度未保存，停止后续任务，避免重复操作")
                     aborted = True
                 extra = ""
                 if quiz_info:
