@@ -138,7 +138,7 @@ def test_adjacent_dropdowns():
     _check_dropdowns("")
 
 
-def _submission(monkeypatch, mode):
+def _submission(monkeypatch, mode, *, data=None, log=None):
     page = Mock()
     button = Mock()
     page.query_selector.side_effect = lambda sel: (
@@ -150,6 +150,8 @@ def _submission(monkeypatch, mode):
         if mode in ("rejected", "confirmed"):
             response = Mock(url="/newExploration/submit")
             response.json.return_value = {"code": 0 if mode == "confirmed" else 1}
+            if data is not None:
+                response.json.return_value["data"] = data
             page.on.call_args.args[1](response)
 
     def evaluate(code, *args):
@@ -170,7 +172,7 @@ def _submission(monkeypatch, mode):
                  "_answer_open_questions", "_fill_selfcheck"):
         monkeypatch.setattr(ai, name, Mock(return_value=None))
     monkeypatch.setattr(upload, "fill_work_upload", Mock(return_value=True))
-    result = ai._handle_quiz(Mock(), Mock(), Mock(), page, Mock(), Mock(), {"id": "x"})
+    result = ai._handle_quiz(Mock(), Mock(), log or Mock(), page, Mock(), Mock(), {"id": "x"})
     assert result["uploaded"] is True
     assert button.click.call_count == int(mode != "missing")
     page.on.assert_called_once()

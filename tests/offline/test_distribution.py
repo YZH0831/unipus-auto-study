@@ -17,6 +17,7 @@ PRIVATE = (
     "state/api_session.json", "state/storage_state.json", "state/progress.json",
     "state/ui_profile/Cookies", "output/fixture.json", "logs/debug.log",
     "data/answers.json", "data/answer_bank.json", "data/transcripts.json",
+    "data/answer_bank.json.lock", "data/.write-synthetic.tmp",
     "data/audio_index.json", "data/question_pool.json", "data/audio_cache/sample.wav",
     "mobile/shots/screen.png", ".venv/private.py",
 )

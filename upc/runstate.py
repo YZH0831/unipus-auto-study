@@ -6,38 +6,14 @@
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial, wraps
 import json
-import os
 import re
 import time
 from pathlib import Path
 
-from .atomic import replace_bytes
-
-
-@contextmanager
-def _locked(path):
-    """同一路径的协作写入者锁定独立文件，避免 replace 后锁住旧文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_name(path.name + ".lock").open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+from .atomic import locked_file as _locked, replace_bytes
 
 
 @dataclass(frozen=True)

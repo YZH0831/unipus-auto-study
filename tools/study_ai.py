@@ -27,6 +27,8 @@
 页面提示语 / 打开失败重试 / 熔断阈值 / 缓存有效期：data/page_rules.yaml
 """
 import argparse
+from copy import deepcopy
+from enum import Enum
 import json
 import logging
 import re
@@ -42,7 +44,7 @@ sys.path.insert(0, str(ROOT))
 # 页面提示语 / 失败策略 / 断点续跑缓存：外置，平台改版只改 data/page_rules.yaml
 from upc.page_rules import (is_pc_unsupported,  # noqa: E402
                             load as load_page_rules)
-from upc.atomic import replace_bytes
+from upc.atomic import locked_file, replace_bytes
 from upc.runstate import FailureUpdate, RunState  # noqa: E402
 from upc.study_results import PassReport, assess_quiz, build_report, score_message
 
@@ -308,6 +310,8 @@ def _record_quiz_failure(
 
 
 def main() -> int:
+    global _BANK_CACHE
+    _BANK_CACHE = None  # 同一进程再次运行或切换教材时重新获取磁盘快照。
     args = _parse_args()
 
     from upc import video as V
@@ -2019,38 +2023,100 @@ def _bank_path():
     return ROOT / "data" / "answer_bank.json"
 
 
+def _read_bank(path: Path) -> dict[str, dict[str, Any]]:
+    """只把文件缺失视为新题库。无法验证的快照不能拿来覆盖原文件。"""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    bank = json.loads(raw)
+    if not isinstance(bank, dict) or not all(isinstance(v, dict) for v in bank.values()):
+        raise ValueError("invalid bank structure")
+    return bank
+
+
 def _load_bank():
     """标准答案题库（第一次提交后从 analysis 解出来的）。"""
     global _BANK_CACHE
     if _BANK_CACHE is None:
         try:
-            _BANK_CACHE = json.loads(_bank_path().read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            _BANK_CACHE = {}
+            _BANK_CACHE = _read_bank(_bank_path())
+        except (OSError, ValueError, RecursionError):
+            return {}  # 只读降级，不缓存读取故障。
     return _BANK_CACHE
 
 
-def _save_bank(leaf_id, letters, score, group_letters=None, blocks=None):
+class _BankSave(Enum):
+    WRITTEN = "written"
+    UNCHANGED = "unchanged"
+    CONFLICT = "conflict"
+    FAILED = "failed"
+
+
+def _same_bank_entry(left, right) -> bool:
+    # Python 将 True 与 1 视为相等，但不能据此忽略 JSON 分数类型变化。
+    return left == right and type(left.get("score")) is type(right.get("score"))
+
+
+def _save_bank(leaf_id, letters, score, group_letters=None, blocks=None, *, expected=None) -> _BankSave:
     """沉淀标准答案，下次同题直接用，一次满分。
 
     ★ blocks 是按题/按空分组的答案（见 decrypt.parse_answer_blocks），
       多题页必须靠它才能精确对应；letters 仅保留作旧格式兼容。
     """
+    global _BANK_CACHE
+    path = _bank_path()
+    key = str(leaf_id)
     try:
-        bank = _load_bank()
         entry = {"letters": list(letters), "score": score,
                  "groups": group_letters or []}
         if blocks:
             entry["blocks"] = blocks
-        bank[str(leaf_id)] = entry
-        _bank_path().parent.mkdir(parents=True, exist_ok=True)
-        _bank_path().write_text(
-            json.dumps(bank, ensure_ascii=False, indent=2), encoding="utf-8")
-        # 关键：内存缓存也要更新，否则同一进程内后续叶子读到的还是旧题库
-        global _BANK_CACHE
-        _BANK_CACHE = bank
-    except Exception:  # noqa: BLE001
-        pass
+        with locked_file(path):
+            bank = _read_bank(path)
+            current = bank.get(key, {})
+            if _same_bank_entry(current, entry):
+                _BANK_CACHE = bank
+                return _BankSave.UNCHANGED
+            if expected is not None and not _same_bank_entry(current, expected):
+                # 判断是否写入后，其他写入者已修改同一条。不能用旧判断覆盖新记录。
+                _BANK_CACHE = bank
+                return _BankSave.CONFLICT
+            bank[key] = deepcopy(entry)
+            raw = json.dumps(bank, ensure_ascii=False, indent=2, allow_nan=False)
+            # 替换期间若被取消，下次读取以磁盘为准。仅成功后发布本次快照。
+            _BANK_CACHE = None
+            replace_bytes(path, raw.replace("\n", os.linesep).encode("utf-8"))
+            _BANK_CACHE = bank
+            return _BankSave.WRITTEN
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        _BANK_CACHE = None
+        return _BankSave.FAILED
+
+
+def _store_bank_result(leaf_id, std_letters, std_blocks, score) -> _BankSave:
+    """沿用原有写入条件，旧分数无法比较时保留原文件和已确认的结果。"""
+    old = _load_bank().get(str(leaf_id)) or {}
+    old_score = old.get("score")
+    has_old_answer = bool(old.get("blocks")) or bool(old.get("letters"))
+    # 写入条件：
+    #  ① 题库还没有可用答案（如坏条目被清空）→ 必须写入新答案；
+    #  ② 本次分数更高 → 用更好的答案覆盖；
+    #  ③ 本次满分 → 一定是标准答案，覆盖。
+    try:
+        should_write = (not has_old_answer or
+                        (score is not None and (old_score is None or score > old_score)) or
+                        score == 1)
+    except TypeError:
+        return _BankSave.FAILED
+    if not should_write:
+        return _BankSave.UNCHANGED
+    # ★ letters 字段只在「单题页」才用第一组答案填充；
+    #   多题页的第一组答案冒充扁平列表，第二遍会被当成
+    #   "每题都选这些字母"连环错位——多题页只信 blocks。
+    flat = std_letters or (std_blocks[0] if len(std_blocks) == 1 else [])
+    return _save_bank(leaf_id, flat, score if score is not None else old_score,
+                      blocks=std_blocks, expected=old)
 
 
 def _apply_choice(page, log, group, want):
@@ -3302,28 +3368,14 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
         #   是错的，不要用它覆盖掉可能正确的旧答案，更不能把 score 记成
         #   0/低分导致永远留在 low_ids 死循环。
         if std_letters or std_blocks:
-            _old = (_load_bank().get(str(lf.get("id"))) or {})
-            _old_score = _old.get("score")
-            # 题库里是否已有可用答案（分组或扁平）
-            _has_old_answer = bool(_old.get("blocks")) or bool(_old.get("letters"))
-            # 写入条件：
-            #  ① 题库还没有可用答案（如坏条目被清空）→ 必须写入新答案；
-            #  ② 本次分数更高 → 用更好的答案覆盖；
-            #  ③ 本次满分 → 一定是标准答案，覆盖。
-            should_write = (not _has_old_answer) or (score is not None and
-                            (_old_score is None or score > _old_score)) \
-                            or (score == 1)
-            if should_write:
-                # ★ letters 字段只在「单题页」才用第一组答案填充；
-                #   多题页的第一组答案冒充扁平列表，第二遍会被当成
-                #   "每题都选这些字母"连环错位——多题页只信 blocks。
-                _flat = std_letters or (std_blocks[0]
-                                        if len(std_blocks) == 1 else [])
-                _save_bank(lf.get("id"), _flat,
-                           score if score is not None else _old_score,
-                           blocks=std_blocks)
+            saved = _store_bank_result(lf.get("id"), std_letters, std_blocks, score)
+            if saved is _BankSave.WRITTEN:
                 log.info(f"    已写入题库（score={score}，{len(std_blocks)} 组答案）")
-            if score is not None and score != 1:
+            elif saved is not _BankSave.UNCHANGED:
+                info["bank_save_failed"] = True
+                reason = "同一记录已被修改" if saved is _BankSave.CONFLICT else "读取或写入失败"
+                log.warning(f"    题库未保存（{reason}），本项结果不变")
+            if score is not None and score != 1 and not info.get("bank_save_failed"):
                 log.info(f"    本次 scorePct={score} 未满；"
                          f"第二遍按题库分组答案补满分")
 

@@ -35,3 +35,4 @@ python -B -X utf8 maintenance/quality.py
 - 风险复核清单包括 `_handle_quiz` 的长分支、任务打开失败仍可能返回 0、全局缓存、固定设备坐标和等待、历史网页样本缺失。改动相关路径时更新风险、复现方式和验证范围。跨仓库只复用经本项目验证的经验。
 - AI 任务未完成时，计数和三振状态要在同一次替换中保存。停留后补写可能覆盖其他写入者的更新。用 `python -B -X utf8 -m pytest -q tests/offline/test_failure_progress.py` 复核中断、并发和写入故障。该测试只验证合成任务的本地进度，不证明平台结果。
 - Runner 交互勾选时，Ctrl+C 应在调度前取消并返回 130。回车、all 和 EOF 沿用原有全选行为。用 `python -B -X utf8 -m pytest -q tests/offline/test_runner_pick.py` 复核两个入口、进度文件、报告与会话释放。测试在输入处注入中断，不模拟操作系统按键传递。
+- 本地题库写入要锁内重读并原子替换。保存失败不能发布未落盘的缓存或改写已确认结果。用 `python -B -X utf8 -m pytest -q tests/offline/test_bank_storage.py` 复核损坏文件、同键冲突、取消及报告。仅覆盖合成数据和遵守同一文件锁的写入者。

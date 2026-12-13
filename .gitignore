@@ -16,6 +16,8 @@ state/*
 # 题库/字幕/音频索引属于个人积累的学习数据与课程资源，参照学习通仓库约定不入库
 data/answers.json
 data/answer_bank.json
+data/answer_bank.json.lock
+data/.write-*.tmp
 data/audio_index.json
 data/transcripts.json
 data/question_pool.json
