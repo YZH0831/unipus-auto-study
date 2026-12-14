@@ -2,7 +2,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Version](https://img.shields.io/badge/version-v1.2.1-orange)
+![Version](https://img.shields.io/badge/version-v1.2.2-orange)
 
 > 用 **真实浏览器**（Playwright 驱动本机 Edge）完成 U校园（Unipus）课程的
 > **学习时长、视频/音频、单元测试、口语录音**，带 **AI 版两遍满分答题**
@@ -14,7 +14,7 @@
 > 时长 WebSocket 通道均默认强制 TLS 校验证书（WebSocket 仅显式设置
 > `UNIPUS_WS_INSECURE=1` 时可降级，会打印风险警告），账号密码用 DPAPI 加密存本机。
 
-当前版本 **v1.2.1**（2026-12-13）｜平台 Windows 10/11｜许可 MIT
+当前源码版本 **v1.2.2**（2026-12-14）｜平台 Windows 10/11｜许可 MIT
 GitHub 仓库：https://github.com/YZH0831/unipus-auto-study
 
 > **EN** · Automate Unipus (U校园) courses with a real browser (Playwright + Edge):
@@ -25,7 +25,9 @@ GitHub 仓库：https://github.com/YZH0831/unipus-auto-study
 
 ## 更新说明
 
-当前版本 **v1.2.1**（2026-12-13），已发布到 GitHub。
+当前源码版本 **v1.2.2**（2026-12-14）。
+
+- **v1.2.2**：修复 Runner 选单元时的 Ctrl+C 取消处理，强化本地题库与进度保存的一致性，遇到关键进度写入失败时保留任务结果并中止后续调度。
 
 - **v1.2.1**：把单项任务判定与报告汇总抽成 `upc/study_results.py`，并拆开参数解析、进度准备与日志渲染；统一移动端三个入口的退出码与异常处理（失败即停、不再误报成功），修复任务名为空时日志切片报错；新增 `maintenance/` 维护规范与 `quality.py` 统一离线检查（297 个测试标识、13 组历史缺陷、114 个分发项），发布前门禁改为「resolve → 离线回归 → 归档校验」。运行依赖不变。
 - **v1.2.0**：新增离线测试隔离体系与 CI 工作流；修复状态、配置、资源、控制面板、移动端及分发类共 13 组缺陷，累计 42 项新增回归检查。
