@@ -65,9 +65,9 @@ class Runner:
                 return 1
 
             self.report.leaves = leaves
-            self._execute(leaves)
+            exit_code = self._execute(leaves)
             self._summary()
-            return 0
+            return exit_code
         except KeyboardInterrupt:
             self.log.warning("\n用户中断（Ctrl+C），正在保存报告…")
             try:
@@ -324,7 +324,7 @@ class Runner:
         return kept
 
     # ==================================================================
-    def _execute(self, leaves):
+    def _execute(self, leaves) -> int:
         rounds = max(1, int(self.cfg.safety.retry_rounds) + 1)
         for rnd in range(1, rounds + 1):
             todo = [l for l in leaves if l.status in ("pending", "failed")]
@@ -338,7 +338,7 @@ class Runner:
 
             for i, leaf in enumerate(todo, 1):
                 if self._should_stop():
-                    return
+                    return 0
                 self.log.info("-" * 62)
                 self.log.info(f"[{i}/{len(todo)}] {leaf.display}")
                 try:
@@ -348,7 +348,12 @@ class Runner:
                     leaf.status = "failed"
                     leaf.note = str(exc)[:80]
                 self.log.info(f"  → {leaf.status}  {leaf.note}")
-                self._try_save_tree()
+                if self._try_save_tree() is False:
+                    message = "目录进度未保存，停止后续任务"
+                    self.log.error(message)
+                    self.report.add_note(message)
+                    return 1
+        return 0
 
     def _plan_budget(self, leaves):
         """计算时长预算。
@@ -604,7 +609,7 @@ class Runner:
         from .runstate import RunState
         from pathlib import Path
         state = RunState(Path(self.cfg.state_dir) / "progress.json", log=self.log)
-        state.save_tree(self.report.course, [leaf.to_dict() for leaf in self.report.leaves])
+        return state.save_tree(self.report.course, [leaf.to_dict() for leaf in self.report.leaves])
 
     def _summary(self):
         self.report.save()

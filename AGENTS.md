@@ -37,3 +37,4 @@ python -B -X utf8 maintenance/quality.py
 - Runner 交互勾选时，Ctrl+C 应在调度前取消并返回 130。回车、all 和 EOF 沿用原有全选行为。用 `python -B -X utf8 -m pytest -q tests/offline/test_runner_pick.py` 复核两个入口、进度文件、报告与会话释放。测试在输入处注入中断，不模拟操作系统按键传递。
 - 本地题库写入要锁内重读并原子替换。保存失败不能发布未落盘的缓存或改写已确认结果。用 `python -B -X utf8 -m pytest -q tests/offline/test_bank_storage.py` 复核损坏文件、同键冲突、取消及报告。仅覆盖合成数据和遵守同一文件锁的写入者。
 - 打开任务失败且进度保存失败时，应先保留 open_failed 和 persistence_failed，再中止本轮及后续轮次。用 `python -B -X utf8 -m pytest -q tests/offline/test_open_progress.py` 复核拒写、连续失败阈值、停用续跑、取消和下一次独立运行。合成故障在本地注入。
+- 历史现场只扫描普通文件名。先扫描再锁内重读，整批成功才报告导入数量。导入失败应在创建会话前停止，目录或节级记录写入失败时保留当前任务结果并停止后续调度。用 `python -B -X utf8 -m pytest -q tests/offline/test_progress_import.py tests/offline/test_runner_pick.py` 复核并发、取消、拒写及恢复。

@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial, wraps
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -34,6 +35,21 @@ def _failure_count(record: dict) -> int:
     return prior
 
 
+def _history_keys(dump_dir) -> list[str]:
+    try:
+        entries = os.scandir(dump_dir)
+    except FileNotFoundError:
+        return []
+    pattern = re.compile(r"incomplete_(.+)\.json")
+    keys = []
+    with entries as iterator:
+        for entry in iterator:
+            match = pattern.fullmatch(entry.name)
+            if match and entry.is_file(follow_symlinks=False):
+                keys.append(match.group(1))
+    return keys
+
+
 def _update(method, *, in_memory=False):
     @wraps(method)
     def update(self, *args, **kwargs):
@@ -45,10 +61,16 @@ def _update(method, *, in_memory=False):
             with _locked(self.path):
                 self.data = self._read()
                 return method(self, *args, **kwargs)
-        except (OSError, ValueError) as exc:
-            self.data = previous
+        except (OSError, ValueError, KeyboardInterrupt) as exc:
+            # 中断可能发生在原子替换前或后，磁盘上的完整版本才是最终结果。
+            try:
+                self.data = self._read()
+            except (OSError, ValueError):
+                self.data = previous
+            if isinstance(exc, KeyboardInterrupt):
+                raise
             if self.log:
-                self.log.warning(f"进度更新失败，已保留原文件 ({type(exc).__name__})")
+                self.log.warning(f"进度更新失败 ({type(exc).__name__})")
             return False
     return update
 
@@ -225,7 +247,6 @@ class RunState:
         self._save()
         return FailureUpdate(count, manual)
 
-    @_update
     def seed_fails_from_dumps(self, dump_dir, log=None) -> int:
         """把历史失败现场（output/incomplete_*.json）折算成失败计数。
 
@@ -236,35 +257,44 @@ class RunState:
         """
         if not self.enabled:
             return 0
-        pat = re.compile(r"^incomplete_(.+)\.json$")
-        n = 0
+        # 现场沿用文件名作为证据。先完整扫描，再锁内重读进度并合并。
+        logger = log or self.log
         try:
-            for f in Path(dump_dir).glob("*.json"):
-                m = pat.match(f.name)
-                if not m:
-                    continue
-                key = m.group(1)
-                old = self.data["leaves"].get(key)
-                rec = dict(old) if isinstance(old, dict) else {}
-                if int(rec.get("fails") or 0) >= 2:
-                    continue
-                rec["fails"] = 2
-                rec.setdefault("status", "incomplete")
-                rec.setdefault("name", "")
-                rec["ts"] = time.time()
-                self.data["leaves"][key] = rec
-                n += 1
-        except Exception as exc:  # noqa: BLE001  现场折算失败不影响刷课
-            if log:
-                log.debug(f"现场 dump 折算失败（忽略）：{type(exc).__name__}")
-            return n
-        if n:
-            self.data["updated_at"] = time.time()
+            keys = _history_keys(dump_dir)
+        except OSError as exc:
+            if logger:
+                logger.warning(f"历史失败现场扫描失败 ({type(exc).__name__})")
+            return False
+        if not keys:
+            return 0
+        count = self._seed_history(keys)
+        if count and logger:
+            logger.info(f"检测到 {count} 个历史失败现场：已预置 2 振在身，"
+                        "再失败 1 次即出局跳过")
+        return count
+
+    @_update
+    def _seed_history(self, keys: list[str]) -> int:
+        leaves = self.data["leaves"]
+        now = time.time()
+        count = 0
+        for key in keys:
+            rec = leaves.setdefault(key, {})
+            if not isinstance(rec, dict):
+                raise ValueError("invalid progress record")
+            if _failure_count(rec) >= 2:
+                continue
+            rec["fails"] = 2
+            rec.setdefault("status", "incomplete")
+            rec.setdefault("name", "")
+            # 历史现场不能延长已有跳过判定的有效期。
+            if rec["status"] not in self.SKIP_STATUSES:
+                rec["ts"] = now
+            count += 1
+        if count:
+            self.data["updated_at"] = now
             self._save()
-            if log:
-                log.info(f"检测到 {n} 个历史失败现场：已预置 2 振在身，"
-                         "再失败 1 次即出局跳过")
-        return n
+        return count
 
     @_update
     def reset_manual(self) -> int:

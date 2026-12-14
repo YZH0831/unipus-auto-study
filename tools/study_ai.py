@@ -288,7 +288,9 @@ def _prepare_progress(
                  "「真播重做点不亮」，本轮不再回退重做（省时长）")
     # 历史失败现场（incomplete_ dump）预置 2 振：
     # 这些叶子反复重做过仍不 pass，再失败 1 次即出局，不再无限重做
-    state.seed_fails_from_dumps(ROOT / "output", log)
+    if state.seed_fails_from_dumps(ROOT / "output", log) is False:
+        log.error("历史失败记录导入失败，停止本次运行")
+        return False
     if state.cached_unsupported_count:
         log.info(f"本地断点续跑缓存：{state.cached_unsupported_count} 个 "
                  f"PC 端不支持项（{ttl_days:g} 天内直接跳过）")
@@ -888,6 +890,7 @@ def main() -> int:
                 #   平台压根不把它算进节完成度，怎么重做都不会蓝。
                 _mkey = lf.get("micro_id") or f"{lf.get('unit')}|{lf.get('micro')}"
                 retried = False
+                retry_save_failed = False
                 if (not save_failed and args.mode == "adaptive" and args.verify and fast
                         and is_last and micro_now is False
                         and midx not in unsupported_micros):
@@ -939,9 +942,13 @@ def main() -> int:
                         log.info(f"    回退后本节: {outcome}")
                         if micro_now is False:
                             white_blocked.add(midx)
-                            if state.enabled and state.burn_retry(_mkey, lf.get("micro")) is not False:
-                                log.info("    已记账：这一节以后不再回退真播重做"
-                                         "（想重试用 --retry-burn-reset）")
+                            if state.enabled:
+                                retry_save_failed = state.burn_retry(_mkey, lf.get("micro")) is False
+                                if retry_save_failed:
+                                    log.error("节级重试记录未保存，结束本项后停止运行")
+                                else:
+                                    log.info("    已记账：这一节以后不再回退真播重做"
+                                             "（想重试用 --retry-burn-reset）")
 
                 done += 1
                 rec = {**lf, "status": "done", "played": played,
@@ -959,6 +966,10 @@ def main() -> int:
                     rec["persistence_failed"] = True
                     aborted = True
                 elif not quiz_outcome.failed and not _save_task_progress(state, rec, cache_status, log):
+                    aborted = True
+                if retry_save_failed:
+                    rec["retry_persistence_failed"] = True
+                    rec["persistence_failed"] = True
                     aborted = True
                 extra = ""
                 if quiz_info:
@@ -3305,12 +3316,15 @@ def _handle_quiz(session, cfg, log, page, popup, humanizer, lf, choice_mode="all
                 # 自动留存现场，便于事后分析没识别出来的题型
                 try:
                     _d = page.evaluate(JS_DUMP_UNKNOWN) or {}
-                    _f = ROOT / "output" / f"incomplete_{lf.get('id')}.json"
-                    _f.write_text(json.dumps(_d, ensure_ascii=False, indent=2),
-                                  encoding="utf-8")
+                    marker_id = str(lf.get("id"))
+                    if not marker_id or any(ch in marker_id for ch in ("/", "\\", ":")):
+                        raise ValueError("invalid marker id")
+                    _f = ROOT / "output" / f"incomplete_{marker_id}.json"
+                    # 文件名会参与下次历史计数，完整写入后才发布。
+                    replace_bytes(_f, json.dumps(_d, ensure_ascii=False, indent=2).encode("utf-8"))
                     log.info(f"    现场已留存: {_f.name}")
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001  留存失败仍保留本项未完成判定
+                    log.warning(f"    未完成现场未保存 ({type(exc).__name__})")
                 # ★ 文件上传题：平台要求上传作品文件（拖拽区），程序永远
                 #   补不上，每遍重做纯浪费时长。标记 needs_upload，
                 #   下一轮起像「App 端不支持」一样直接跳过，不再打开页面。

@@ -138,7 +138,7 @@ def test_adjacent_dropdowns():
     _check_dropdowns("")
 
 
-def _submission(monkeypatch, mode, *, data=None, log=None):
+def _submission(monkeypatch, mode, *, data=None, log=None, leaf_id="x"):
     page = Mock()
     button = Mock()
     page.query_selector.side_effect = lambda sel: (
@@ -167,12 +167,12 @@ def _submission(monkeypatch, mode, *, data=None, log=None):
 
     button.click.side_effect = click
     page.evaluate.side_effect = evaluate
-    monkeypatch.setattr(ai, "_transcripts", lambda: {"x": {"text": "fixture"}})
+    monkeypatch.setattr(ai, "_transcripts", lambda: {leaf_id: {"text": "fixture"}})
     for name in ("_get_llm", "_handle_roleplay", "_pick_roleplay_role",
                  "_answer_open_questions", "_fill_selfcheck"):
         monkeypatch.setattr(ai, name, Mock(return_value=None))
     monkeypatch.setattr(upload, "fill_work_upload", Mock(return_value=True))
-    result = ai._handle_quiz(Mock(), Mock(), log or Mock(), page, Mock(), Mock(), {"id": "x"})
+    result = ai._handle_quiz(Mock(), Mock(), log or Mock(), page, Mock(), Mock(), {"id": leaf_id})
     assert result["uploaded"] is True
     assert button.click.call_count == int(mode != "missing")
     page.on.assert_called_once()

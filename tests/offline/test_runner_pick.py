@@ -131,3 +131,51 @@ def test_noninteractive_does_not_prompt(pick):
     pick.prompt.assert_not_called()
     pick.run.runner._process_leaf.assert_called_once_with(pick.leaves[1])
     pick.session.close.assert_called_once()
+
+
+@pytest.mark.parametrize("after", [0, 1])
+def test_directory_save_failure_stops_and_reports_pending(pick, monkeypatch, after):
+    from upc import runstate
+
+    saved = pick.progress.read_bytes()
+    write = runstate.replace_bytes
+
+    def deny(path, raw):
+        nonlocal saved
+        if Runner._process_leaf.call_count > after:
+            raise PermissionError("synthetic-private")
+        write(path, raw)
+        saved = raw
+
+    monkeypatch.setattr(runstate, "replace_bytes", deny)
+    assert pick.run() == 1
+    assert pick.progress.read_bytes() == saved
+    assert Runner._process_leaf.call_count == after + 1
+    pick.session.close.assert_called_once()
+    report, = pick.output.glob("report_*.json")
+    data = json.loads(report.read_bytes())
+    assert data["counts"]["done"] == after + 1 and data["counts"]["pending"] == 3 - after
+    assert "目录进度未保存" in data["notes"][-1]["text"]
+    assert "目录进度未保存" in report.with_suffix(".md").read_text(encoding="utf-8")
+    assert "synthetic-private" not in str(pick.log.method_calls)
+
+
+def test_normal_stop_before_first_leaf_does_not_report_save_failure(pick, monkeypatch):
+    before = pick.progress.read_bytes()
+    monkeypatch.setattr(Runner, "_should_stop", Mock(return_value=True))
+    assert pick.run() == 0
+    pick.run.runner._try_save_tree.assert_not_called()
+    assert pick.progress.read_bytes() == before and not pick.run.runner.report.notes
+    pick.session.close.assert_called_once()
+
+
+def test_retry_round_can_finish_and_persist(pick):
+    def process(leaf):
+        leaf.status = "failed" if Runner._process_leaf.call_count == 1 else "done"
+
+    Runner._process_leaf.side_effect = process
+    assert pick.run("--units", "2") == 0
+    assert pick.run.runner._try_save_tree.call_count == 2
+    item, = json.loads(pick.progress.read_bytes())["items"]
+    assert item["status"] == "done" and not pick.run.runner.report.notes
+    pick.session.close.assert_called_once()
