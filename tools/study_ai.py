@@ -295,6 +295,17 @@ def _prepare_progress(
     return True
 
 
+def _save_task_progress(
+    state: RunState, record: dict[str, Any], cache_status: str, log: logging.Logger
+) -> bool:
+    """报告保留任务本身的状态，另记进度更新失败。禁用续跑时 mark 返回 0。"""
+    if state.mark(record.get("id"), cache_status, record.get("name")) is False:
+        record["persistence_failed"] = True
+        log.error("进度未保存，停止后续任务，避免重复操作")
+        return False
+    return True
+
+
 def _record_quiz_failure(
     state: RunState, leaf: dict[str, Any], log: logging.Logger
 ) -> FailureUpdate | None:
@@ -758,8 +769,11 @@ def main() -> int:
                 if not _open_leaf(page, url, log,
                                   retries=nav["goto_retries"],
                                   backoff_ms=nav["backoff_ms"]):
-                    report.append({**lf, "status": "open_failed"})
-                    state.mark(lf.get("id"), "failed", lf.get("name"))
+                    rec = {**lf, "status": "open_failed"}
+                    report.append(rec)
+                    if not _save_task_progress(state, rec, "failed", log):
+                        aborted = True
+                        break
                     consecutive_failures += 1
                     limit = nav["max_consecutive_failures"]
                     if limit and consecutive_failures >= limit:
@@ -941,12 +955,10 @@ def main() -> int:
                 rec.update(fields)
                 report.append(rec)
                 # 失败项在停留前已尝试过原子更新。补写会覆盖期间其他写入者的新状态。
-                if not quiz_outcome.failed:
-                    save_failed = state.mark(lf.get("id"), cache_status, lf.get("name")) is False
-                    if save_failed:
-                        log.error("进度未保存，停止后续任务，避免重复操作")
                 if save_failed:
                     rec["persistence_failed"] = True
+                    aborted = True
+                elif not quiz_outcome.failed and not _save_task_progress(state, rec, cache_status, log):
                     aborted = True
                 extra = ""
                 if quiz_info:

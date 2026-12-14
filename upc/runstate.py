@@ -24,6 +24,16 @@ class FailureUpdate:
     manual: bool
 
 
+def _failure_count(record: dict) -> int:
+    """兼容旧版十进制字符串，拒绝截断或覆盖损坏的计数。"""
+    prior = record.get("fails", 0)
+    if isinstance(prior, str) and prior.strip().isdecimal():
+        prior = int(prior)
+    if type(prior) is not int or prior < 0:
+        raise ValueError("invalid failure count")
+    return prior
+
+
 def _update(method, *, in_memory=False):
     @wraps(method)
     def update(self, *args, **kwargs):
@@ -174,8 +184,10 @@ class RunState:
             "name": str(name or "")[:60],
         }
         old = self.data["leaves"].get(str(leaf_id))
-        if isinstance(old, dict) and old.get("fails"):
-            rec["fails"] = int(old["fails"])      # 保留历史失败计数
+        if isinstance(old, dict) and "fails" in old:
+            count = _failure_count(old)
+            if old["fails"]:  # 旧格式省略数值 0，字符串 "0" 则转为整数。
+                rec["fails"] = count      # 保留历史失败计数
         self.data["leaves"][str(leaf_id)] = rec
         self.data["updated_at"] = time.time()
         self._save()
@@ -200,12 +212,7 @@ class RunState:
         key = str(leaf_id)
         old = self.data["leaves"].get(key)
         rec = dict(old) if isinstance(old, dict) else {}
-        prior = rec.get("fails", 0)
-        if isinstance(prior, str) and prior.strip().isdecimal():
-            prior = int(prior)
-        if type(prior) is not int or prior < 0:
-            raise ValueError("invalid failure count")
-        count = prior + 1
+        count = _failure_count(rec) + 1
         manual = classify and count >= 3
         rec["status"] = "needs_manual" if manual else "incomplete"
         rec["ts"] = time.time()

@@ -352,3 +352,17 @@ F02	tests.offline.test_state::test_tree_save_preserves_ai_progress
 -	tests.offline.test_bank_storage::test_local_cache_problems_do_not_override_receipt[skip]
 -	tests.offline.test_bank_storage::test_local_save_does_not_change_confirmed_result[saved]
 -	tests.offline.test_bank_storage::test_local_save_does_not_change_confirmed_result[failed]
+-	tests.offline.test_open_progress::test_open_failure_denied_once_stops_then_can_restart
+-	tests.offline.test_open_progress::test_third_open_failure_cannot_trigger_relogin_after_write_error
+-	tests.offline.test_open_progress::test_cli_lock_error_after_completed_item
+-	tests.offline.test_open_progress::test_invalid_progress_stops_without_overwrite[partial]
+-	tests.offline.test_open_progress::test_invalid_progress_stops_without_overwrite[mapping-count]
+-	tests.offline.test_open_progress::test_invalid_progress_stops_without_overwrite[fraction-count]
+-	tests.offline.test_open_progress::test_recorded_or_disabled_open_failure_continues[saved]
+-	tests.offline.test_open_progress::test_recorded_or_disabled_open_failure_continues[disabled]
+-	tests.offline.test_open_progress::test_progress_and_report_replacement_denied
+-	tests.offline.test_open_progress::test_open_does_not_increment_existing_count[zero]
+-	tests.offline.test_open_progress::test_open_does_not_increment_existing_count[legacy-zero]
+-	tests.offline.test_open_progress::test_open_does_not_increment_existing_count[legacy-spaces]
+-	tests.offline.test_open_progress::test_open_does_not_increment_existing_count[integer]
+-	tests.offline.test_open_progress::test_cancel_during_open_progress_replace

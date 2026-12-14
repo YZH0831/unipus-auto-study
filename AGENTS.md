@@ -36,3 +36,4 @@ python -B -X utf8 maintenance/quality.py
 - AI 任务未完成时，计数和三振状态要在同一次替换中保存。停留后补写可能覆盖其他写入者的更新。用 `python -B -X utf8 -m pytest -q tests/offline/test_failure_progress.py` 复核中断、并发和写入故障。该测试只验证合成任务的本地进度，不证明平台结果。
 - Runner 交互勾选时，Ctrl+C 应在调度前取消并返回 130。回车、all 和 EOF 沿用原有全选行为。用 `python -B -X utf8 -m pytest -q tests/offline/test_runner_pick.py` 复核两个入口、进度文件、报告与会话释放。测试在输入处注入中断，不模拟操作系统按键传递。
 - 本地题库写入要锁内重读并原子替换。保存失败不能发布未落盘的缓存或改写已确认结果。用 `python -B -X utf8 -m pytest -q tests/offline/test_bank_storage.py` 复核损坏文件、同键冲突、取消及报告。仅覆盖合成数据和遵守同一文件锁的写入者。
+- 打开任务失败且进度保存失败时，应先保留 open_failed 和 persistence_failed，再中止本轮及后续轮次。用 `python -B -X utf8 -m pytest -q tests/offline/test_open_progress.py` 复核拒写、连续失败阈值、停用续跑、取消和下一次独立运行。合成故障在本地注入。
